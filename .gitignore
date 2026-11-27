@@ -20,3 +20,15 @@ upload_to_huggingface.py
 dist/
 
 *.license
+
+# IDE & Experiment Artifacts
+.idea/
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+*.edf
+*.npy
+wandb/
+checkpoints/
+outputs/
