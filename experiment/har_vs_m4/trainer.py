@@ -480,6 +480,7 @@ class ControlledSleepTrainer(CurriculumTrainer):
         # Ensure identical LoRA initialization seed before enabling LoRA
         seed_everything(self.seed)
         self._enable_lora_if_needed(current_stage)
+        self._configure_sp_gradient_checkpointing()
 
         if self._eval_only_mode and self._checkpoint_exists(current_stage):
             seed_everything(self.seed)
@@ -513,3 +514,42 @@ class ControlledSleepTrainer(CurriculumTrainer):
             "epoch": ckpt.get("epoch", "?"),
             "val_loss": ckpt.get("val_loss", "?"),
         }
+
+    def _configure_sp_gradient_checkpointing(self) -> None:
+        """
+        Original CurriculumTrainer wires `--gradient_checkpointing` only for Flamingo.
+        Enable non-reentrant activation checkpointing on OpenTSLMSP's LLM when requested
+        so `batch_size=4` fits comfortably inside 24GB RTX 3090 VRAM with identical math.
+        """
+        if not self.gradient_checkpointing:
+            return
+        llm = self._get_model().llm
+        if hasattr(llm, "config"):
+            llm.config.use_cache = False
+        llm.gradient_checkpointing_enable(
+            gradient_checkpointing_kwargs={"use_reentrant": False}
+        )
+        if self.rank == 0:
+            print(
+                f"🧠 [{self.exp_name}] Enabled LLM gradient checkpointing "
+                f"(use_reentrant=False) to prevent 24GB VRAM OOM while keeping batch_size=4."
+            )
+
+    def _evaluate_stage(
+        self,
+        stage: str,
+        test_loader,
+        stage_name: str,
+        metric_func=None,
+        epoch: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Re-enable KV cache during autoregressive evaluation for full generation speed."""
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        llm = self._get_model().llm
+        if hasattr(llm, "config"):
+            llm.config.use_cache = True
+        return super()._evaluate_stage(
+            stage, test_loader, stage_name, metric_func, epoch
+        )
+
