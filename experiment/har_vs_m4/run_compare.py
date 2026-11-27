@@ -21,6 +21,9 @@ import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+# Align CUDA GPU indices with `nvidia-smi` physical PCI bus order BEFORE importing torch
+os.environ.setdefault("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SRC_ROOT = REPO_ROOT / "src"
 for _p in (str(REPO_ROOT), str(SRC_ROOT)):
@@ -132,7 +135,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--device",
         type=str,
         default=None,
-        help="Device override ('cuda', 'cpu', 'mps'; default: auto-detect)",
+        help="Device override ('cuda', 'cuda:1', 'cpu', 'mps'; default: auto-pick freest GPU)",
+    )
+    parser.add_argument(
+        "--gpu",
+        type=str,
+        default=None,
+        help="Physical GPU ID matching nvidia-smi (e.g., '1'); sets CUDA_VISIBLE_DEVICES inside Python",
     )
     parser.add_argument(
         "--seed",
@@ -218,6 +227,7 @@ def resolve_config(args: argparse.Namespace) -> Dict[str, Any]:
         "results_root": results_root,
         "batch_size": args.batch_size,
         "device": args.device,
+        "gpu": args.gpu if args.gpu is not None else os.environ.get("GPU_ID"),
         "seed": seed,
         "gradient_checkpointing": args.gradient_checkpointing,
         "eval_only": args.eval_only,
@@ -390,10 +400,59 @@ def print_comparison_summary(
     print(f"📁 Summary JSON saved to: {summary_path}")
 
 
+def select_and_verify_cuda_device(requested_device: Optional[str]) -> Optional[str]:
+    """
+    Inspect free VRAM across all visible GPUs (`torch.cuda.mem_get_info`) and
+    automatically pick the GPU with the most free VRAM if `requested_device` is
+    None or 'cuda'. Prevents landing on a busy GPU and triggering Windows WDDM
+    Shared System Memory 40x slowdown.
+    """
+    import torch
+
+    if not torch.cuda.is_available():
+        return requested_device
+    if requested_device is not None and not requested_device.startswith("cuda"):
+        return requested_device
+
+    num_gpus = torch.cuda.device_count()
+    print(
+        f"🖥️  Visible CUDA GPUs ({num_gpus}, CUDA_DEVICE_ORDER={os.environ.get('CUDA_DEVICE_ORDER')}, "
+        f"CUDA_VISIBLE_DEVICES={os.environ.get('CUDA_VISIBLE_DEVICES', '<all>')}):"
+    )
+    gpu_stats = []
+    for idx in range(num_gpus):
+        free_b, total_b = torch.cuda.mem_get_info(idx)
+        free_gb = free_b / (1024**3)
+        total_gb = total_b / (1024**3)
+        name = torch.cuda.get_device_name(idx)
+        gpu_stats.append((idx, free_gb, total_gb, name))
+        print(f"   cuda:{idx} -> {name} | Free: {free_gb:5.2f} GB / {total_gb:5.2f} GB")
+
+    if requested_device and ":" in requested_device:
+        chosen_idx = int(requested_device.split(":", 1)[1])
+    else:
+        chosen_idx = max(gpu_stats, key=lambda x: x[1])[0]
+
+    torch.cuda.set_device(chosen_idx)
+    chosen_free_gb = next(g[1] for g in gpu_stats if g[0] == chosen_idx)
+    chosen_device = f"cuda:{chosen_idx}"
+    print(f"✅ Using {chosen_device} ({chosen_free_gb:.2f} GB free VRAM)")
+    if chosen_free_gb < 14.0:
+        print(
+            f"⚠️  WARNING: {chosen_device} only has {chosen_free_gb:.2f} GB free VRAM! "
+            f"On Windows WDDM, VRAM contention spills into system RAM and causes severe slowdown."
+        )
+    return chosen_device
+
+
 def main() -> None:
     parser = build_arg_parser()
     args = parser.parse_args()
     cfg = resolve_config(args)
+
+    # Apply --gpu BEFORE importing torch so PyTorch only sees the chosen physical GPU
+    if cfg["gpu"] is not None and str(cfg["gpu"]).strip() != "":
+        os.environ["CUDA_VISIBLE_DEVICES"] = str(cfg["gpu"]).strip()
 
     if args.dry_run:
         run_dry_run(cfg)
@@ -409,6 +468,8 @@ def main() -> None:
         resolve_checkpoint_path,
         seed_everything,
     )
+
+    cfg["device"] = select_and_verify_cuda_device(cfg["device"])
 
     set_global_verbose(cfg["verbose"])
     resolved_csv = configure_sleep_dataset_path(cfg["sleep_csv"])
