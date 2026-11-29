@@ -32,3 +32,9 @@ dist/
 wandb/
 checkpoints/
 outputs/
+results/
+**/sleep_cot.csv
+.env
+**/.env
+!**/.env.example
+
