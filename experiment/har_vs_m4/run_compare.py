@@ -36,13 +36,33 @@ EXPERIMENT_SPECS = {
         "env_key": "HAR_CKPT",
         "default_ckpt": "OpenTSLM/llama-3.2-1b-har-sp",
         "expect_lora": True,
-        "description": "Official HAR-CoT SP checkpoint -> Sleep-CoT",
+        "load_lora": True,
+        "from_scratch": False,
+        "description": "Official HAR-CoT SP (Encoder+Projector+HAR-LoRA) -> Sleep-CoT",
     },
     "sleep_from_m4": {
         "env_key": "M4_CKPT",
         "default_ckpt": "OpenTSLM/llama-3.2-1b-m4-sp",
         "expect_lora": False,
-        "description": "Official M4 Captioning SP checkpoint -> Sleep-CoT",
+        "load_lora": False,
+        "from_scratch": False,
+        "description": "Official M4 Captioning SP (Encoder+Projector + Fresh LoRA) -> Sleep-CoT",
+    },
+    "sleep_from_har_no_lora": {
+        "env_key": "HAR_CKPT",
+        "default_ckpt": "OpenTSLM/llama-3.2-1b-har-sp",
+        "expect_lora": True,
+        "load_lora": False,
+        "from_scratch": False,
+        "description": "Ablation: Official HAR Encoder+Projector ONLY + Fresh LoRA -> Sleep-CoT",
+    },
+    "sleep_from_scratch": {
+        "env_key": None,
+        "default_ckpt": None,
+        "expect_lora": None,
+        "load_lora": False,
+        "from_scratch": True,
+        "description": "Baseline: From Scratch (Random Encoder+Projector + Fresh LoRA) -> Sleep-CoT",
     },
 }
 
@@ -92,8 +112,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--experiments",
         nargs="+",
         choices=list(EXPERIMENT_SPECS.keys()),
-        default=list(EXPERIMENT_SPECS.keys()),
-        help="Experiments to run serially (default: sleep_from_har sleep_from_m4)",
+        default=["sleep_from_har", "sleep_from_m4"],
+        help=(
+            "Experiments to run serially (choices: sleep_from_har, sleep_from_m4, "
+            "sleep_from_har_no_lora, sleep_from_scratch)"
+        ),
     )
     parser.add_argument(
         "--llm_id",
@@ -222,6 +245,8 @@ def resolve_config(args: argparse.Namespace) -> Dict[str, Any]:
         "ckpt_specs": {
             "sleep_from_har": har_ckpt,
             "sleep_from_m4": m4_ckpt,
+            "sleep_from_har_no_lora": har_ckpt,
+            "sleep_from_scratch": None,
         },
         "sleep_csv": sleep_csv,
         "results_root": results_root,
@@ -308,11 +333,18 @@ def run_dry_run(cfg: Dict[str, Any]) -> None:
         exp_dir = (cfg["results_root"] / exp_name).resolve()
         exp_dirs[exp_name] = exp_dir
         ckpt_spec = cfg["ckpt_specs"][exp_name]
+        spec_meta = EXPERIMENT_SPECS[exp_name]
         print(f"\n[{exp_name}]")
-        print(f"  - Init checkpoint  : {ckpt_spec} (expect_lora={EXPERIMENT_SPECS[exp_name]['expect_lora']})")
+        print(
+            f"  - Init checkpoint  : {ckpt_spec or '<None: From Scratch>'} "
+            f"(expect_lora={spec_meta['expect_lora']}, load_lora={spec_meta['load_lora']}, "
+            f"from_scratch={spec_meta['from_scratch']})"
+        )
         print(f"  - Isolated dir     : {exp_dir / STAGE_NAME}")
 
-        if _looks_like_local_path(ckpt_spec):
+        if spec_meta["from_scratch"] or ckpt_spec is None:
+            print("  - Scratch check    : Random Encoder + Projector + Fresh LoRA (no ckpt needed)")
+        elif _looks_like_local_path(ckpt_spec):
             # If user explicitly supplied a local path, check existence or report clearly
             if Path(ckpt_spec).expanduser().exists() or (REPO_ROOT / ckpt_spec).exists():
                 p = resolve_checkpoint_path(ckpt_spec, allow_download=False)
@@ -385,19 +417,55 @@ def archive_if_force_rerun(exp_dir: Path) -> None:
 def print_comparison_summary(
     summary_rows: List[Dict[str, Any]], summary_path: Path
 ) -> None:
-    print("\n" + "=" * 78)
-    print("📊 FINAL SLEEP-COT COMPARISON SUMMARY (OpenTSLM-SP / Llama-3.2-1B)")
-    print("=" * 78)
-    header = f"{'Experiment':<18} | {'Accuracy':<20} | {'Macro-F1':<12} | {'Best Epoch':<10}"
+    print("\n" + "=" * 84)
+    print("📊 FINAL SLEEP-COT ABLATION & COMPARISON SUMMARY (OpenTSLM-SP / Llama-3.2-1B)")
+    print("=" * 84)
+    header = f"{'Experiment':<24} | {'Accuracy':<20} | {'Macro-F1':<12} | {'Best Epoch':<10}"
     print(header)
     print("-" * len(header))
     for row in summary_rows:
         acc_str = f"{row['accuracy']:.4f} ({row['accuracy_percentage']:.2f}%)"
         f1_str = f"{row['macro_f1']:.4f}"
         ep_str = str(row.get("best_epoch", "?"))
-        print(f"{row['experiment']:<18} | {acc_str:<20} | {f1_str:<12} | {ep_str:<10}")
-    print("=" * 78)
+        print(f"{row['experiment']:<24} | {acc_str:<20} | {f1_str:<12} | {ep_str:<10}")
+    print("=" * 84)
     print(f"📁 Summary JSON saved to: {summary_path}")
+
+
+def collect_all_completed_summaries(
+    results_root: Path, stage_name: str
+) -> List[Dict[str, Any]]:
+    """Load metrics for all completed experiments under `results_root` for unified comparison."""
+    display_order = [
+        "sleep_from_scratch",
+        "sleep_from_m4",
+        "sleep_from_har_no_lora",
+        "sleep_from_har",
+    ]
+    rows: List[Dict[str, Any]] = []
+    for exp_name in display_order:
+        metrics_file = results_root / exp_name / stage_name / "results" / "metrics.json"
+        if not metrics_file.is_file():
+            continue
+        try:
+            with open(metrics_file, "r", encoding="utf-8") as f:
+                m = json.load(f)
+            if "accuracy" in m and "macro_f1" in m:
+                rows.append(
+                    {
+                        "experiment": exp_name,
+                        "best_epoch": m.get("epoch", "?"),
+                        "accuracy": m["accuracy"],
+                        "accuracy_percentage": m["accuracy_percentage"],
+                        "macro_f1": m["macro_f1"],
+                        "average_f1": m.get("average_f1"),
+                        "total_samples": m.get("total_samples"),
+                        "results_dir": str(results_root / exp_name / stage_name),
+                    }
+                )
+        except Exception:
+            continue
+    return rows
 
 
 def select_and_verify_cuda_device(requested_device: Optional[str]) -> Optional[str]:
@@ -486,7 +554,8 @@ def main() -> None:
         print("\n" + "#" * 78)
         print(f"🚀 Running {exp_name}: {spec['description']}")
         print(f"   Seed            : {cfg['seed']}")
-        print(f"   Init checkpoint : {ckpt_spec}")
+        print(f"   Init checkpoint : {ckpt_spec or '<None: From Scratch>'}")
+        print(f"   Load LoRA state : {spec['load_lora']}")
         print(f"   Output dir      : {exp_dir}")
         print("#" * 78)
 
@@ -495,7 +564,9 @@ def main() -> None:
 
         init_ckpt_path: Optional[Path] = None
         existing_stage4_ckpt = exp_dir / STAGE_NAME / "checkpoints" / "best_model.pt"
-        if not (cfg["eval_only"] and existing_stage4_ckpt.is_file()):
+        if (not spec["from_scratch"]) and not (
+            cfg["eval_only"] and existing_stage4_ckpt.is_file()
+        ):
             init_ckpt_path = resolve_checkpoint_path(
                 ckpt_spec,
                 cache_dir=cfg["hf_cache_dir"],
@@ -508,6 +579,8 @@ def main() -> None:
             exp_results_dir=exp_dir,
             init_ckpt_path=init_ckpt_path,
             expect_lora=spec["expect_lora"],
+            load_lora=spec["load_lora"],
+            from_scratch=spec["from_scratch"],
             seed=cfg["seed"],
             llm_id=cfg["llm_id"],
             device=cfg["device"],
@@ -552,7 +625,17 @@ def main() -> None:
                 torch.cuda.empty_cache()
 
     if summary_rows:
-        summary_path = cfg["results_root"] / "har_vs_m4_summary.json"
+        all_completed_rows = collect_all_completed_summaries(
+            cfg["results_root"], STAGE_NAME
+        )
+        table_rows = all_completed_rows if all_completed_rows else summary_rows
+        summary_filename = (
+            "har_vs_m4_summary.json"
+            if set(cfg["experiments"]) == {"sleep_from_har", "sleep_from_m4"}
+            and len(table_rows) == 2
+            else "sleep_ablation_summary.json"
+        )
+        summary_path = cfg["results_root"] / summary_filename
         payload = {
             "llm_id": cfg["llm_id"],
             "model_type": "OpenTSLMSP",
@@ -560,11 +643,12 @@ def main() -> None:
             "seed": cfg["seed"],
             "batch_size": cfg["batch_size"],
             "timestamp": datetime.datetime.now().isoformat(timespec="seconds"),
-            "experiments": summary_rows,
+            "current_run_experiments": summary_rows,
+            "all_completed_experiments": table_rows,
         }
         with open(summary_path, "w", encoding="utf-8") as f:
             json.dump(payload, f, indent=2, ensure_ascii=False)
-        print_comparison_summary(summary_rows, summary_path)
+        print_comparison_summary(table_rows, summary_path)
 
 
 if __name__ == "__main__":
