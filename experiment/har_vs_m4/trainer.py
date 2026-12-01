@@ -208,10 +208,14 @@ def validate_and_load_sp_checkpoint(
     ckpt_path: Path,
     exp_name: str,
     expect_lora: Optional[bool] = None,
+    load_lora: bool = True,
 ) -> Dict[str, Any]:
     """
     Strictly validate and load an OpenTSLMSP checkpoint (`encoder_state`,
     `projector_state`, and stage-appropriate `lora_state`).
+    If `load_lora=False` (for the `sleep_from_har_no_lora` ablation), still verifies
+    that the checkpoint matches `expect_lora`, then intentionally keeps freshly
+    initialized Stage-4 LoRA weights while loading `encoder_state` + `projector_state`.
     Raises RuntimeError immediately on any key/shape/LoRA-mode mismatch.
     """
     if not ckpt_path.is_file():
@@ -301,9 +305,16 @@ def validate_and_load_sp_checkpoint(
                 + "; ".join(details)
             )
 
-        lora_loaded = model.load_lora_state_from_checkpoint(
-            checkpoint, allow_missing=False
-        )
+        if load_lora:
+            lora_loaded = model.load_lora_state_from_checkpoint(
+                checkpoint, allow_missing=False
+            )
+        else:
+            print(
+                f"🧪 [{exp_name}] Verified lora_state in checkpoint ({matched_lora} tensors), "
+                f"INTENTIONALLY SKIPPED loading it (load_lora=False); keeping freshly "
+                f"initialized Stage-4 LoRA adapters ({len(exp_lora_keys)} tensors)."
+            )
     else:
         print(
             f"🔎 [{exp_name}] lora_state: checkpoint has lora_enabled=False "
@@ -426,6 +437,8 @@ class ControlledSleepTrainer(CurriculumTrainer):
         exp_results_dir: Path,
         init_ckpt_path: Optional[Path],
         expect_lora: Optional[bool],
+        load_lora: bool = True,
+        from_scratch: bool = False,
         seed: int = 42,
         llm_id: str = "meta-llama/Llama-3.2-1B",
         device: Optional[str] = None,
@@ -436,6 +449,8 @@ class ControlledSleepTrainer(CurriculumTrainer):
         self._custom_results_dir = str(exp_results_dir)
         self.init_ckpt_path = init_ckpt_path
         self.expect_lora = expect_lora
+        self.load_lora = load_lora
+        self.from_scratch = from_scratch
         self.seed = seed
         self._eval_only_mode = eval_only
 
@@ -491,6 +506,28 @@ class ControlledSleepTrainer(CurriculumTrainer):
                 "val_loss": "?",
             }
 
+        if self.from_scratch:
+            model = self._get_model()
+            enc_n = len(model.encoder.state_dict())
+            proj_n = len(model.projector.state_dict())
+            lora_n = sum(
+                1
+                for n, p in model.llm.named_parameters()
+                if p.requires_grad and "lora_" in n
+            )
+            print(
+                f"🆕 [{self.exp_name}] From-scratch baseline (seed={self.seed}): "
+                f"keeping randomly initialized Encoder ({enc_n} tensors), "
+                f"Projector ({proj_n} tensors), and Stage-4 LoRA ({lora_n} tensors)."
+            )
+            seed_everything(self.seed)
+            return {
+                "stage": f"{self.exp_name} (random initialization, seed={self.seed})",
+                "metrics": {},
+                "epoch": 0,
+                "val_loss": "N/A (scratch)",
+            }
+
         if self.init_ckpt_path is None:
             raise RuntimeError(
                 f"[{self.exp_name}] Initial checkpoint path is required for training."
@@ -501,6 +538,7 @@ class ControlledSleepTrainer(CurriculumTrainer):
             ckpt_path=self.init_ckpt_path,
             exp_name=self.exp_name,
             expect_lora=self.expect_lora,
+            load_lora=self.load_lora,
         )
         ckpt = info["checkpoint"]
 
