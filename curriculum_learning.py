@@ -110,6 +110,7 @@ class CurriculumTrainer:
         dist_backend: str = "nccl",
         local_rank: int = int(os.environ.get("LOCAL_RANK", 0)),
         llm_id: str = None,
+        sleep_stats_unit: str = "v",
     ):
         """
         Initialize the curriculum trainer.
@@ -131,6 +132,8 @@ class CurriculumTrainer:
             )
         self.llm_id = llm_id
         self.llm_id_safe = self._sanitize_llm_id(llm_id)
+        self.sleep_stats_unit = sleep_stats_unit
+        SleepEDFCoTQADataset.set_stats_unit(self.sleep_stats_unit)
 
         # Distributed training parameters
         self.gradient_checkpointing = gradient_checkpointing
@@ -1686,6 +1689,13 @@ def main():
     parser.add_argument(
         "--verbose", default=False, action="store_true", help="Enable verbose logging"
     )
+    parser.add_argument(
+        "--sleep_stats_unit",
+        type=str,
+        choices=["v", "uv"],
+        default="v",
+        help="Prompt stats unit for SleepEDFCoTQADataset ('v' default legacy Volts .4f, 'uv' microvolts .2f)",
+    )
 
     args = parser.parse_args()
 
@@ -1702,6 +1712,7 @@ def main():
         dist_backend=args.dist_backend,
         local_rank=args.local_rank,
         llm_id=args.llm_id,
+        sleep_stats_unit=args.sleep_stats_unit,
     )
 
     # Run curriculum

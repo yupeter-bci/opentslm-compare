@@ -4,15 +4,65 @@
 # SPDX-License-Identifier: MIT
 
 from datasets import Dataset
-from typing import List, Tuple, Literal
+from typing import List, Tuple, Literal, Optional
 import os
 from opentslm.prompt.text_time_series_prompt import TextTimeSeriesPrompt
 from opentslm.time_series_datasets.QADataset import QADataset
 from opentslm.time_series_datasets.sleep.sleepedf_cot_loader import load_sleepedf_cot_splits
 import numpy as np
 
+VALID_SLEEP_STATS_UNITS = ("v", "uv")
+
+
 class SleepEDFCoTQADataset(QADataset):
-    def __init__(self, split: Literal["train", "test", "validation"], EOS_TOKEN: str, format_sample_str: bool = False, time_series_format_function=None):
+    _stats_unit_override: Optional[str] = None
+    _cached_stats_unit: Optional[str] = None
+
+    @classmethod
+    def set_stats_unit(cls, unit: Literal["v", "uv"]) -> None:
+        normalized = str(unit).strip().lower()
+        if normalized not in VALID_SLEEP_STATS_UNITS:
+            raise ValueError(
+                f"Invalid sleep_stats_unit='{unit}'. Expected one of {VALID_SLEEP_STATS_UNITS}."
+            )
+        cls._stats_unit_override = normalized
+        os.environ["OPENTSLM_SLEEP_STATS_UNIT"] = normalized
+        if cls._cached_stats_unit != normalized:
+            for attr in ("loaded", "_train_dataset", "_validation_dataset", "_test_dataset"):
+                if attr in cls.__dict__:
+                    delattr(cls, attr)
+
+    @classmethod
+    def get_stats_unit(cls) -> str:
+        unit = (
+            cls._stats_unit_override
+            if cls._stats_unit_override is not None
+            else os.environ.get("OPENTSLM_SLEEP_STATS_UNIT", "v")
+        )
+        normalized = str(unit).strip().lower() or "v"
+        if normalized not in VALID_SLEEP_STATS_UNITS:
+            raise ValueError(
+                f"Invalid sleep_stats_unit='{unit}'. Expected one of {VALID_SLEEP_STATS_UNITS}."
+            )
+        return normalized
+
+    def __init__(
+        self,
+        split: Literal["train", "test", "validation"],
+        EOS_TOKEN: str,
+        format_sample_str: bool = False,
+        time_series_format_function=None,
+        stats_unit: Optional[Literal["v", "uv"]] = None,
+    ):
+        if stats_unit is not None:
+            self.set_stats_unit(stats_unit)
+        active_unit = self.get_stats_unit()
+        cls = self.__class__
+        if getattr(cls, "_cached_stats_unit", None) != active_unit:
+            for attr in ("loaded", "_train_dataset", "_validation_dataset", "_test_dataset"):
+                if attr in cls.__dict__:
+                    delattr(cls, attr)
+            cls._cached_stats_unit = active_unit
         super().__init__(split, EOS_TOKEN, format_sample_str, time_series_format_function)
 
     def _load_splits(self) -> Tuple[Dataset, Dataset, Dataset]:
@@ -44,13 +94,26 @@ class SleepEDFCoTQADataset(QADataset):
 
     def _get_text_time_series_prompt_list(self, row) -> List[TextTimeSeriesPrompt]:
         series = np.array(row["time_series"], dtype=np.float32)
-        mean = float(np.mean(series))
-        std = float(np.std(series))
+        raw_mean = float(np.mean(series))
+        raw_std = float(np.std(series))
         min_std = 1e-6
-        std = max(std, min_std)
-        series_norm = (series - mean) / std
-        text_prompt = f"The following is the EEG time series, it has mean {mean:.4f} and std {std:.4f}:"
-        
+        norm_std = max(raw_std, min_std)
+        series_norm = (series - raw_mean) / norm_std
+
+        stats_unit = self.get_stats_unit()
+        if stats_unit == "uv":
+            mean_uv = raw_mean * 1e6
+            std_uv = raw_std * 1e6
+            text_prompt = (
+                f"The following is the EEG time series, "
+                f"it has mean {mean_uv:.2f} uV and std {std_uv:.2f} uV:"
+            )
+        else:
+            text_prompt = (
+                f"The following is the EEG time series, "
+                f"it has mean {raw_mean:.4f} and std {norm_std:.4f}:"
+            )
+
         return [TextTimeSeriesPrompt(text_prompt, series_norm.tolist())]
 
     @staticmethod

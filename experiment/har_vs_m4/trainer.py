@@ -444,6 +444,7 @@ class ControlledSleepTrainer(CurriculumTrainer):
         device: Optional[str] = None,
         gradient_checkpointing: bool = False,
         eval_only: bool = False,
+        sleep_stats_unit: str = "v",
     ):
         self.exp_name = exp_name
         self._custom_results_dir = str(exp_results_dir)
@@ -460,6 +461,7 @@ class ControlledSleepTrainer(CurriculumTrainer):
             device=device,
             gradient_checkpointing=gradient_checkpointing,
             llm_id=llm_id,
+            sleep_stats_unit=sleep_stats_unit,
         )
 
     def _init_distributed(self):

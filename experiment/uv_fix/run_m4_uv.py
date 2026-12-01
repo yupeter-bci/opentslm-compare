@@ -1,0 +1,368 @@
+#!/usr/bin/env python3
+"""
+Single-variable controlled runner for `sleep_from_m4_uv`:
+  - Identical initialization (`OpenTSLM/llama-3.2-1b-m4-sp`, Stage 2 M4 without HAR-LoRA)
+  - Identical seed (`42`), batch_size (`4`), learning rates, early stopping (`patience=5`),
+    and evaluation decoding (`max_new_tokens=2000`) as `results/sleep_from_m4/`
+  - Single controlled change: `--sleep_stats_unit uv` (`mean_uv:.2f uV` and `std_uv:.2f uV`)
+  - Isolated output directory: `results/sleep_from_m4_uv/stage4_sleep_cot/`
+  - Automatically runs 930-sample CSV export & 1-vs-1 comparison against `results/sleep_from_m4/`
+    upon completion.
+"""
+
+from __future__ import annotations
+
+import argparse
+import gc
+import os
+import sys
+from pathlib import Path
+from typing import Any, Dict, Optional
+
+# Align CUDA GPU indices with `nvidia-smi` physical PCI bus order BEFORE importing torch
+os.environ.setdefault("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+SRC_ROOT = REPO_ROOT / "src"
+for _p in (str(REPO_ROOT), str(SRC_ROOT)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+from experiment.har_vs_m4.run_compare import (  # noqa: E402
+    archive_if_force_rerun,
+    load_dotenv_file,
+    select_and_verify_cuda_device,
+)
+
+EXP_NAME = "sleep_from_m4_uv"
+BASELINE_EXP_NAME = "sleep_from_m4"
+DEFAULT_M4_CKPT = "OpenTSLM/llama-3.2-1b-m4-sp"
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Controlled single-variable experiment `sleep_from_m4_uv` "
+            "(Stage 2 M4 -> Sleep-CoT with microvolt prompt stats)"
+        )
+    )
+    parser.add_argument(
+        "--env_file",
+        type=str,
+        default=str(Path("experiment") / ".env"),
+        help="Optional .env file path (default: experiment/.env; ignored if absent)",
+    )
+    parser.add_argument(
+        "--exp_name",
+        type=str,
+        default=EXP_NAME,
+        help=f"Experiment output folder name under results_root (default: {EXP_NAME})",
+    )
+    parser.add_argument(
+        "--sleep_stats_unit",
+        type=str,
+        choices=["v", "uv"],
+        default="uv",
+        help="Prompt stats unit for SleepEDFCoTQADataset (default: 'uv' for this fix experiment)",
+    )
+    parser.add_argument(
+        "--llm_id",
+        type=str,
+        default=None,
+        help="Base LLM ID or local cached path (default: env LLM_ID or meta-llama/Llama-3.2-1B)",
+    )
+    parser.add_argument(
+        "--m4_ckpt",
+        type=str,
+        default=None,
+        help=f"Stage 2 M4 SP checkpoint (.pt path or HF repo ID, default: {DEFAULT_M4_CKPT})",
+    )
+    parser.add_argument(
+        "--sleep_csv",
+        type=str,
+        default=None,
+        help="Optional path to sleep_cot.csv",
+    )
+    parser.add_argument(
+        "--results_root",
+        type=str,
+        default=None,
+        help="Root results directory (default: 'results' -> writes to results/sleep_from_m4_uv/)",
+    )
+    parser.add_argument(
+        "--baseline_dir",
+        type=str,
+        default=None,
+        help="Baseline sleep_from_m4 directory for 1-vs-1 post-training report (default: <results_root>/sleep_from_m4)",
+    )
+    parser.add_argument(
+        "--batch_size",
+        type=int,
+        default=4,
+        help="Training batch size (locked to 4 matching sleep_from_m4)",
+    )
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=42,
+        help="Random seed (locked to 42 matching sleep_from_m4)",
+    )
+    parser.add_argument(
+        "--gpu",
+        type=str,
+        default=None,
+        help="Physical GPU ID matching nvidia-smi (e.g., '0' or '1'); sets CUDA_VISIBLE_DEVICES before torch import",
+    )
+    parser.add_argument(
+        "--device",
+        type=str,
+        default=None,
+        help="Device override ('cuda', 'cuda:0', 'cpu'; default: auto-pick freest GPU)",
+    )
+    parser.add_argument(
+        "--gradient_checkpointing",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Enable non-reentrant LLM gradient checkpointing matching sleep_from_m4 on 3090 (default: True)",
+    )
+    parser.add_argument(
+        "--eval_only",
+        action="store_true",
+        default=False,
+        help="Skip training and only evaluate existing best_model.pt in results/sleep_from_m4_uv/",
+    )
+    parser.add_argument(
+        "--force_rerun",
+        action="store_true",
+        default=False,
+        help="Archive existing results/sleep_from_m4_uv/ with timestamp before starting fresh",
+    )
+    parser.add_argument(
+        "--skip_post_eval",
+        action="store_true",
+        default=False,
+        help="Skip automatic post-training 930-row CSV export & Markdown comparison report",
+    )
+    parser.add_argument(
+        "--dry_run",
+        action="store_true",
+        default=False,
+        help="Verify config, output directory isolation, M4 checkpoint path, and 'uv' prompt unit without training",
+    )
+    parser.add_argument(
+        "--verbose",
+        action="store_true",
+        default=False,
+        help="Enable verbose OpenTSLM logging",
+    )
+    return parser
+
+
+def resolve_m4_uv_config(args: argparse.Namespace) -> Dict[str, Any]:
+    env_path = Path(args.env_file).expanduser()
+    if not env_path.is_absolute():
+        cand = Path.cwd() / env_path
+        env_path = cand if cand.is_file() else (REPO_ROOT / env_path)
+    load_dotenv_file(env_path)
+
+    llm_id = args.llm_id or os.environ.get("LLM_ID") or "meta-llama/Llama-3.2-1B"
+    m4_ckpt = args.m4_ckpt or os.environ.get("M4_CKPT") or DEFAULT_M4_CKPT
+    sleep_csv = (
+        args.sleep_csv if args.sleep_csv is not None else os.environ.get("SLEEP_COT_CSV")
+    )
+
+    results_root_raw = args.results_root or os.environ.get("RESULTS_ROOT") or "results"
+    results_root = Path(results_root_raw).expanduser()
+    if not results_root.is_absolute():
+        results_root = (REPO_ROOT / results_root).resolve()
+
+    exp_dir = (results_root / args.exp_name).resolve()
+    base_dir = (
+        Path(args.baseline_dir).expanduser().resolve()
+        if args.baseline_dir
+        else (results_root / BASELINE_EXP_NAME).resolve()
+    )
+
+    if exp_dir == base_dir:
+        raise RuntimeError(
+            f"Safety abort: experiment output dir ({exp_dir}) must NOT equal baseline dir ({base_dir})!"
+        )
+
+    return {
+        "exp_name": args.exp_name,
+        "sleep_stats_unit": args.sleep_stats_unit,
+        "llm_id": llm_id,
+        "m4_ckpt": m4_ckpt,
+        "sleep_csv": sleep_csv,
+        "results_root": results_root,
+        "exp_dir": exp_dir,
+        "base_dir": base_dir,
+        "batch_size": args.batch_size,
+        "seed": args.seed,
+        "gpu": args.gpu if args.gpu is not None else os.environ.get("GPU_ID"),
+        "device": args.device,
+        "gradient_checkpointing": args.gradient_checkpointing,
+        "eval_only": args.eval_only,
+        "force_rerun": args.force_rerun,
+        "skip_post_eval": args.skip_post_eval,
+        "hf_cache_dir": os.environ.get("HF_HOME") or None,
+        "verbose": args.verbose,
+    }
+
+
+def run_dry_run(cfg: Dict[str, Any]) -> None:
+    from opentslm.model_config import (
+        EARLY_STOP_PAT,
+        GRAD_CLIP_NORM,
+        LR_ENCODER,
+        LR_PROJECTOR,
+        PATCH_SIZE,
+        WARMUP_FRAC,
+        WEIGHT_DECAY,
+    )
+    from opentslm.time_series_datasets.sleep.SleepEDFCoTQADataset import (
+        SleepEDFCoTQADataset,
+    )
+    from experiment.har_vs_m4.trainer import (
+        STAGE_NAME,
+        _looks_like_local_path,
+        configure_sleep_dataset_path,
+        resolve_checkpoint_path,
+        seed_everything,
+    )
+
+    seed_everything(cfg["seed"])
+    SleepEDFCoTQADataset.set_stats_unit(cfg["sleep_stats_unit"])
+    csv_path = configure_sleep_dataset_path(cfg["sleep_csv"])
+
+    print("=" * 78)
+    print("🧪 DRY RUN: Controlled Single-Variable Experiment `sleep_from_m4_uv`")
+    print("=" * 78)
+    print(f"• Experiment name     : {cfg['exp_name']}")
+    print(f"• Active stats unit   : {SleepEDFCoTQADataset.get_stats_unit()} (env={os.environ.get('OPENTSLM_SLEEP_STATS_UNIT')})")
+    print(f"• Base LLM            : {cfg['llm_id']}")
+    print(f"• Init M4 checkpoint  : {cfg['m4_ckpt']} (expect_lora=False, load_lora=False)")
+    print(f"• Seed & Batch size   : seed={cfg['seed']}, batch_size={cfg['batch_size']}, patch_size={PATCH_SIZE}")
+    print(f"• Locked hyperparams  : epochs=60, early_stop={EARLY_STOP_PAT}, lr_enc={LR_ENCODER:.1e}, lr_proj={LR_PROJECTOR:.1e}, wd={WEIGHT_DECAY}, clip={GRAD_CLIP_NORM}, warmup={WARMUP_FRAC}")
+    print(f"• Grad checkpointing  : {cfg['gradient_checkpointing']}")
+    print(f"• Sleep CSV path      : {csv_path} ({'EXISTS' if csv_path.is_file() else 'auto-download on run'})")
+    print(f"• Isolated output dir : {cfg['exp_dir'] / STAGE_NAME}")
+    print(f"• Baseline compare dir: {cfg['base_dir'] / STAGE_NAME} ({'EXISTS' if (cfg['base_dir'] / STAGE_NAME).exists() else 'optional'})")
+
+    if _looks_like_local_path(cfg["m4_ckpt"]):
+        if Path(cfg["m4_ckpt"]).expanduser().exists() or (REPO_ROOT / cfg["m4_ckpt"]).exists():
+            resolved = resolve_checkpoint_path(cfg["m4_ckpt"], allow_download=False)
+            print(f"• Local M4 ckpt check : FOUND ({resolved})")
+        else:
+            print(f"• Local M4 ckpt check : Path set for target machine ({cfg['m4_ckpt']})")
+    else:
+        print("• HF M4 repo ID check : Valid HuggingFace repo ID")
+
+    # Quick synthetic check on SleepEDFCoTQADataset._get_text_time_series_prompt_list
+    dummy_ds = SleepEDFCoTQADataset.__new__(SleepEDFCoTQADataset)
+    dummy_prompt = dummy_ds._get_text_time_series_prompt_list(
+        {"time_series": [25e-6, -25e-6, 15e-6, -15e-6]}
+    )[0].get_text()
+    print(f"• Sample prompt check : {dummy_prompt}")
+    if cfg["sleep_stats_unit"] == "uv" and "uV:" not in dummy_prompt:
+        raise RuntimeError(f"Expected 'uV:' in prompt, got: {dummy_prompt}")
+    print("\n🎉 DRY RUN PASSED! Ready to run `sleep_from_m4_uv` on the 3090 machine.")
+
+
+def main() -> None:
+    parser = build_arg_parser()
+    args = parser.parse_args()
+    cfg = resolve_m4_uv_config(args)
+
+    if cfg["gpu"] is not None and str(cfg["gpu"]).strip() != "":
+        os.environ["CUDA_VISIBLE_DEVICES"] = str(cfg["gpu"]).strip()
+
+    if args.dry_run:
+        run_dry_run(cfg)
+        return
+
+    import torch
+    from opentslm.logger import set_global_verbose
+    from opentslm.time_series_datasets.sleep.SleepEDFCoTQADataset import (
+        SleepEDFCoTQADataset,
+    )
+    from experiment.har_vs_m4.trainer import (
+        STAGE_NAME,
+        ControlledSleepTrainer,
+        compute_and_persist_sleep_metrics,
+        configure_sleep_dataset_path,
+        resolve_checkpoint_path,
+        seed_everything,
+    )
+    from experiment.uv_fix.evaluate_m4_uv import run_post_evaluation
+
+    SleepEDFCoTQADataset.set_stats_unit(cfg["sleep_stats_unit"])
+    cfg["device"] = select_and_verify_cuda_device(cfg["device"])
+    set_global_verbose(cfg["verbose"])
+
+    resolved_csv = configure_sleep_dataset_path(cfg["sleep_csv"])
+    print(f"📊 Using Sleep-CoT dataset path: {resolved_csv}")
+    print(
+        f"📏 Active Sleep-CoT prompt stats unit: '{SleepEDFCoTQADataset.get_stats_unit()}'"
+    )
+
+    if cfg["force_rerun"] and not cfg["eval_only"]:
+        archive_if_force_rerun(cfg["exp_dir"])
+
+    init_ckpt_path: Optional[Path] = None
+    existing_stage4_ckpt = cfg["exp_dir"] / STAGE_NAME / "checkpoints" / "best_model.pt"
+    if not (cfg["eval_only"] and existing_stage4_ckpt.is_file()):
+        init_ckpt_path = resolve_checkpoint_path(
+            cfg["m4_ckpt"],
+            cache_dir=cfg["hf_cache_dir"],
+            allow_download=True,
+        )
+
+    seed_everything(cfg["seed"])
+    trainer = ControlledSleepTrainer(
+        exp_name=cfg["exp_name"],
+        exp_results_dir=cfg["exp_dir"],
+        init_ckpt_path=init_ckpt_path,
+        expect_lora=False,
+        load_lora=False,
+        from_scratch=False,
+        seed=cfg["seed"],
+        llm_id=cfg["llm_id"],
+        device=cfg["device"],
+        gradient_checkpointing=cfg["gradient_checkpointing"],
+        eval_only=cfg["eval_only"],
+        sleep_stats_unit=cfg["sleep_stats_unit"],
+    )
+
+    try:
+        trainer.run_curriculum(
+            stages=[STAGE_NAME],
+            batch_size=cfg["batch_size"],
+            eval_only=cfg["eval_only"],
+        )
+        if (not torch.distributed.is_initialized()) or trainer.rank == 0:
+            metrics = compute_and_persist_sleep_metrics(cfg["exp_dir"])
+            print(
+                f"\n✅ [{cfg['exp_name']}] Official Metrics: "
+                f"Accuracy={metrics['accuracy_percentage']:.2f}% ({metrics['accuracy']:.4f}), "
+                f"Macro-F1={metrics['macro_f1']:.4f}, Best Epoch={metrics.get('epoch', '?')}"
+            )
+            if not cfg["skip_post_eval"]:
+                run_post_evaluation(
+                    uv_exp_dir=cfg["exp_dir"],
+                    base_exp_dir=cfg["base_dir"],
+                    sleep_csv=cfg["sleep_csv"],
+                    output_dir=cfg["exp_dir"],
+                )
+    finally:
+        del trainer
+        gc.collect()
+        if torch.cuda.is_available():
+            try:
+                torch.cuda.empty_cache()
+            except Exception:
+                pass
+
+
+if __name__ == "__main__":
+    main()
