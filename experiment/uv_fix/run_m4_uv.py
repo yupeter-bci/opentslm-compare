@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import gc
+import math
 import os
 import sys
 from pathlib import Path
@@ -36,7 +37,10 @@ from experiment.har_vs_m4.run_compare import (  # noqa: E402
 
 EXP_NAME = "sleep_from_m4_uv"
 BASELINE_EXP_NAME = "sleep_from_m4"
+METHOD2_EXP_NAME = "sleep_from_m4_uv_m2_w01_l1"
 DEFAULT_M4_CKPT = "OpenTSLM/llama-3.2-1b-m4-sp"
+BASELINE_M4_REVISION = "6962a6472641f82fb8ae075b1dcf55ad7cad1b91"
+DEFAULT_LLM = "meta-llama/Llama-3.2-1B"
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -55,8 +59,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--exp_name",
         type=str,
-        default=EXP_NAME,
-        help=f"Experiment output folder name under results_root (default: {EXP_NAME})",
+        default=None,
+        help=f"Output folder name (default: {EXP_NAME}, or {METHOD2_EXP_NAME} for Method 2)",
     )
     parser.add_argument(
         "--sleep_stats_unit",
@@ -155,6 +159,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=False,
         help="Enable verbose OpenTSLM logging",
     )
+    parser.add_argument("--use_method2_loss", action="store_true", help="Enable audit-weighted segment loss")
+    parser.add_argument("--hard_cot_weight", type=float, default=0.1)
+    parser.add_argument("--ans_loss_weight", type=float, default=1.0)
+    parser.add_argument("--early_stop_metric", choices=("total_loss", "ans_loss"), default="ans_loss")
+    parser.add_argument("--audit_dir", type=Path, default=Path("outputs") / "method2_audit")
     return parser
 
 
@@ -165,22 +174,26 @@ def resolve_m4_uv_config(args: argparse.Namespace) -> Dict[str, Any]:
         env_path = cand if cand.is_file() else (REPO_ROOT / env_path)
     load_dotenv_file(env_path)
 
-    llm_id = args.llm_id or os.environ.get("LLM_ID") or "meta-llama/Llama-3.2-1B"
+    llm_id = args.llm_id or os.environ.get("LLM_ID") or DEFAULT_LLM
     m4_ckpt = args.m4_ckpt or os.environ.get("M4_CKPT") or DEFAULT_M4_CKPT
     sleep_csv = (
         args.sleep_csv if args.sleep_csv is not None else os.environ.get("SLEEP_COT_CSV")
     )
 
-    results_root_raw = args.results_root or os.environ.get("RESULTS_ROOT") or "results"
+    method2 = args.use_method2_loss
+    exp_name = args.exp_name or (METHOD2_EXP_NAME if method2 else EXP_NAME)
+    results_root_raw = args.results_root or (
+        "outputs" if method2 else (os.environ.get("RESULTS_ROOT") or "results")
+    )
     results_root = Path(results_root_raw).expanduser()
     if not results_root.is_absolute():
         results_root = (REPO_ROOT / results_root).resolve()
 
-    exp_dir = (results_root / args.exp_name).resolve()
+    exp_dir = (results_root / exp_name).resolve()
     base_dir = (
         Path(args.baseline_dir).expanduser().resolve()
         if args.baseline_dir
-        else (results_root / BASELINE_EXP_NAME).resolve()
+        else ((REPO_ROOT / "results" / EXP_NAME) if method2 else (results_root / BASELINE_EXP_NAME)).resolve()
     )
 
     if exp_dir == base_dir:
@@ -188,8 +201,34 @@ def resolve_m4_uv_config(args: argparse.Namespace) -> Dict[str, Any]:
             f"Safety abort: experiment output dir ({exp_dir}) must NOT equal baseline dir ({base_dir})!"
         )
 
+    audit_dir = args.audit_dir.expanduser()
+    if not audit_dir.is_absolute():
+        audit_dir = REPO_ROOT / audit_dir
+    audit_dir = audit_dir.resolve()
+    if method2:
+        if (args.sleep_stats_unit, args.seed, args.batch_size, args.gradient_checkpointing) != ("uv", 42, 4, True):
+            raise ValueError("Method 2 requires the UV baseline settings: uv, seed=42, batch_size=4 and gradient checkpointing")
+        if llm_id != DEFAULT_LLM and not Path(llm_id).expanduser().is_dir():
+            raise ValueError(f"Use {DEFAULT_LLM} or a directory containing the same local model snapshot")
+        if m4_ckpt != DEFAULT_M4_CKPT and not any(
+            path.exists() for path in (Path(m4_ckpt).expanduser(), REPO_ROOT / m4_ckpt)
+        ):
+            raise ValueError(f"Use {DEFAULT_M4_CKPT} or a local copy of the baseline M4 checkpoint")
+        if not 0 <= args.hard_cot_weight <= 1 or not math.isfinite(args.ans_loss_weight) or args.ans_loss_weight <= 0:
+            raise ValueError("Expected hard_cot_weight in [0, 1] and a finite positive ans_loss_weight")
+        if "LOCAL_RANK" in os.environ or int(os.environ.get("WORLD_SIZE", "1")) > 1:
+            raise ValueError("Use a single Python process for the single-GPU Method 2 experiment")
+        if len(Path(exp_name).parts) != 1 or Path(exp_name).name != exp_name:
+            raise ValueError("Method 2 exp_name must be a folder name")
+        protected_dirs = {base_dir, audit_dir, (REPO_ROOT / "results" / EXP_NAME).resolve(),
+                          (REPO_ROOT / "results" / BASELINE_EXP_NAME).resolve()}
+        if exp_name in {EXP_NAME, BASELINE_EXP_NAME} or any(
+            exp_dir == path or exp_dir in path.parents or path in exp_dir.parents for path in protected_dirs
+        ):
+            raise ValueError("Method 2 output must be separate from baseline and audit directories")
+
     return {
-        "exp_name": args.exp_name,
+        "exp_name": exp_name,
         "sleep_stats_unit": args.sleep_stats_unit,
         "llm_id": llm_id,
         "m4_ckpt": m4_ckpt,
@@ -207,6 +246,12 @@ def resolve_m4_uv_config(args: argparse.Namespace) -> Dict[str, Any]:
         "skip_post_eval": args.skip_post_eval,
         "hf_cache_dir": os.environ.get("HF_HOME") or None,
         "verbose": args.verbose,
+        "use_method2_loss": method2,
+        "m4_revision": BASELINE_M4_REVISION if method2 and m4_ckpt == DEFAULT_M4_CKPT else None,
+        "hard_cot_weight": args.hard_cot_weight,
+        "ans_loss_weight": args.ans_loss_weight,
+        "early_stop_metric": args.early_stop_metric,
+        "audit_dir": audit_dir,
     }
 
 
@@ -236,7 +281,10 @@ def run_dry_run(cfg: Dict[str, Any]) -> None:
     csv_path = configure_sleep_dataset_path(cfg["sleep_csv"])
 
     print("=" * 78)
-    print("🧪 DRY RUN: Controlled Single-Variable Experiment `sleep_from_m4_uv`")
+    if cfg["use_method2_loss"]:
+        print(f"🧪 DRY RUN: Method 2 `{cfg['exp_name']}`")
+    else:
+        print("🧪 DRY RUN: Controlled Single-Variable Experiment `sleep_from_m4_uv`")
     print("=" * 78)
     print(f"• Experiment name     : {cfg['exp_name']}")
     print(f"• Active stats unit   : {SleepEDFCoTQADataset.get_stats_unit()} (env={os.environ.get('OPENTSLM_SLEEP_STATS_UNIT')})")
@@ -266,7 +314,10 @@ def run_dry_run(cfg: Dict[str, Any]) -> None:
     print(f"• Sample prompt check : {dummy_prompt}")
     if cfg["sleep_stats_unit"] == "uv" and "uV:" not in dummy_prompt:
         raise RuntimeError(f"Expected 'uV:' in prompt, got: {dummy_prompt}")
-    print("\n🎉 DRY RUN PASSED! Ready to run `sleep_from_m4_uv` on the 3090 machine.")
+    if cfg["use_method2_loss"]:
+        print(f"• Method 2           : {cfg['audit_dir']}, hard_cot_weight={cfg['hard_cot_weight']}, "
+              f"ans_loss_weight={cfg['ans_loss_weight']}, early_stop_metric={cfg['early_stop_metric']}")
+    print(f"\n🎉 DRY RUN PASSED! Ready to run `{cfg['exp_name']}` on the 3090 machine.")
 
 
 def main() -> None:
@@ -306,8 +357,16 @@ def main() -> None:
         f"📏 Active Sleep-CoT prompt stats unit: '{SleepEDFCoTQADataset.get_stats_unit()}'"
     )
 
+    if cfg["use_method2_loss"] and (not torch.cuda.is_available() or not str(cfg["device"]).startswith("cuda")):
+        raise RuntimeError("Method 2 requires CUDA for full training/evaluation")
     if cfg["force_rerun"] and not cfg["eval_only"]:
         archive_if_force_rerun(cfg["exp_dir"])
+
+    if cfg["use_method2_loss"]:
+        from experiment.uv_fix.method2_trainer import run_method2
+
+        run_method2(cfg, resolved_csv)
+        return
 
     init_ckpt_path: Optional[Path] = None
     existing_stage4_ckpt = cfg["exp_dir"] / STAGE_NAME / "checkpoints" / "best_model.pt"

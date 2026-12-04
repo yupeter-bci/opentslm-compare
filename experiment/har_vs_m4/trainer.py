@@ -87,6 +87,8 @@ def resolve_checkpoint_path(
     ckpt_spec: str,
     cache_dir: Optional[str] = None,
     allow_download: bool = True,
+    *,
+    revision: Optional[str] = None,
 ) -> Path:
     """
     Resolve an initial checkpoint specification to a local `.pt` file path.
@@ -136,6 +138,7 @@ def resolve_checkpoint_path(
         filename="model_checkpoint.pt",
         cache_dir=cache_dir,
         local_files_only=False,
+        revision=revision,
     )
     return Path(downloaded).resolve()
 

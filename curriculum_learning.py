@@ -337,7 +337,8 @@ class CurriculumTrainer:
             )
 
     def _save_checkpoint(
-        self, stage: str, epoch: int, val_loss: float, optimizer, scheduler
+        self, stage: str, epoch: int, val_loss: float, optimizer, scheduler,
+        *, checkpoint_name: str = "best_model.pt",
     ):
         """Save model checkpoint for a specific stage."""
         checkpoint_dir = os.path.join(self.results_dir, stage, "checkpoints")
@@ -377,7 +378,7 @@ class CurriculumTrainer:
                 "epoch": epoch,
             }
 
-        checkpoint_path = os.path.join(checkpoint_dir, "best_model.pt")
+        checkpoint_path = os.path.join(checkpoint_dir, checkpoint_name)
 
         # Check disk space before saving
         if self.rank == 0:
@@ -400,7 +401,12 @@ class CurriculumTrainer:
 
         # Try to save with error handling
         try:
-            torch.save(checkpoint, checkpoint_path)
+            if checkpoint_name == "best_model.pt":
+                torch.save(checkpoint, checkpoint_path)
+            else:
+                temporary_path = checkpoint_path + ".tmp"
+                torch.save(checkpoint, temporary_path)
+                os.replace(temporary_path, checkpoint_path)
         except Exception as e:
             if self.rank == 0:
                 print(f"❌ Failed to save checkpoint: {e}")
@@ -468,11 +474,12 @@ class CurriculumTrainer:
                 print(f"⚠️  Could not read loss history: {e}")
 
     def _load_checkpoint(
-        self, stage: str, optimizer, scheduler, eval_only: bool = False
+        self, stage: str, optimizer, scheduler, eval_only: bool = False,
+        *, checkpoint_name: str = "best_model.pt",
     ):
         """Load model checkpoint for a specific stage."""
         checkpoint_path = os.path.join(
-            self.results_dir, stage, "checkpoints", "best_model.pt"
+            self.results_dir, stage, "checkpoints", checkpoint_name
         )
 
         if os.path.exists(checkpoint_path):
