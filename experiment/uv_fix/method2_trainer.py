@@ -5,6 +5,7 @@ import gc
 import hashlib
 import json
 import math
+from copy import deepcopy
 from pathlib import Path
 
 import torch
@@ -18,47 +19,91 @@ from experiment.har_vs_m4.trainer import (
     load_sleep_eval_parser,
     resolve_checkpoint_path,
 )
-from experiment.uv_fix.method2_loss import AuditedSleepSplit, compute_method2_loss
+from experiment.uv_fix.method2_loss import AuditedSleepSplit, class_balanced_weights, compute_method2_loss, read_audit_table
 from opentslm.model_config import EARLY_STOP_PAT, GRAD_CLIP_NORM, PATCH_SIZE, WARMUP_FRAC
 from opentslm.time_series_datasets.sleep.SleepEDFCoTQADataset import SleepEDFCoTQADataset
+from opentslm.time_series_datasets.util import extend_time_series_to_match_patch_size_and_aggregate
+from scripts.audit_sleep_train_physics import ANSWER_SEPARATOR, SOURCE_STAGES, STAGE_NAMES
 
 SPLITS = {"train": (7434, 2072), "val": (930, 263)}
 SELECTIONS = {"ans_loss": "best_ans_loss", "total_loss": "best_total_loss"}
+V2_SELECTIONS = {"clean_total_loss": "best_clean_total_loss", "total_loss": "best_total_loss"}
 
 
 class Method2SleepTrainer(ControlledSleepTrainer):
-    def __init__(self, *, audit_paths, hard_cot_weight, ans_loss_weight, early_stop_metric, **kwargs):
+    def __init__(self, *, audit_paths, hard_cot_weight, ans_loss_weight, early_stop_metric,
+                 v2=False, class_balance_cot_weight=False, loss_norm_mode="legacy", **kwargs):
         self.audit_paths = audit_paths
         self.hard_cot_weight = hard_cot_weight
         self.ans_loss_weight = ans_loss_weight
         self.early_stop_metric = early_stop_metric
+        self.v2 = v2
+        self.class_balance_cot_weight = class_balance_cot_weight
+        self.loss_norm_mode = loss_norm_mode
         super().__init__(**kwargs)
 
     def _batch_losses(self, batch):
         return compute_method2_loss(
-            self._get_model(), batch, self.hard_cot_weight, self.ans_loss_weight
+            self._get_model(), batch, self.hard_cot_weight, self.ans_loss_weight,
+            align_prompt_boundary=self.v2, loss_norm_mode=self.loss_norm_mode,
         )
 
     @torch.no_grad()
     def _validate_method2(self, loader):
         self.model.eval()
-        sums = torch.zeros(4, device=self.device)
+        sums = torch.zeros(5 if self.v2 else 4, device=self.device)
         for batch in tqdm(loader, desc="Validating Method 2"):
             loss = self._batch_losses(batch)
             clean = torch.tensor(
                 [not sample["method2_target"].hard for sample in batch], device=self.device
             )
-            sums += torch.stack((
+            parts = [
                 loss.total.sum(), loss.cot.sum(), (loss.cot * clean).sum(), loss.answer.sum(),
-            ))
-        total, cot, clean_cot, answer = sums.tolist()
+            ]
+            if self.v2:
+                clean_total = loss.cot + self.ans_loss_weight * loss.answer
+                if self.loss_norm_mode == "legacy":
+                    clean_total = clean_total / (1.0 + self.ans_loss_weight)
+                parts.append((clean_total * clean).sum())
+            sums += torch.stack(parts)
+        total, cot, clean_cot, answer, *clean_total = sums.tolist()
         expected, hard = SPLITS["val"]
-        return {
+        values = {
             "val_total_loss": total / expected,
             "val_cot_loss": cot / expected,
             "val_clean_cot_loss": clean_cot / (expected - hard),
             "val_ans_loss": answer / expected,
         }
+        if self.v2:
+            values["val_clean_total_loss"] = clean_total[0] / (expected - hard)
+        return values
+
+    @torch.inference_mode()
+    def _generation_sentinel(self, examples, epoch):
+        self.model.eval()
+        model = self._get_model()
+        config = deepcopy(model.llm.generation_config)
+        config.num_beams = 1
+        config.temperature = None
+        config.top_p = None
+        eos = model.get_eos_token()
+        eos_id = model.tokenizer.convert_tokens_to_ids(eos)
+        outputs = []
+        for sample in examples:
+            batch = extend_time_series_to_match_patch_size_and_aggregate([sample.copy()], patch_size=PATCH_SIZE)
+            outputs.append(model.generate(
+                batch, max_new_tokens=512, generation_config=config, do_sample=False,
+                use_cache=True, pad_token_id=eos_id, eos_token_id=eos_id,
+            )[0])
+        hits = sum(ANSWER_SEPARATOR in text for text in outputs)
+        with_reasoning = sum(bool(text.rsplit(ANSWER_SEPARATOR, 1)[0].strip())
+                             for text in outputs if ANSWER_SEPARATOR in text)
+        average = sum(len(text.split()) for text in outputs) / len(outputs)
+        print(f"Epoch {epoch} native generation sentinel: Answer: hits={hits}/5, "
+              f"nonempty CoT + Answer:={with_reasoning}/5, mean_words={average:.2f}, "
+              f"first_120={outputs[0][:120]!r}", flush=True)
+        if with_reasoning != 5:
+            print("WARNING: sentinel found missing CoT text or a missing Answer: separator.", flush=True)
 
     def _train_stage(
         self, stage_name, dataset_class, num_epochs, lr_encoder, lr_projector, lr_base,
@@ -69,10 +114,15 @@ class Method2SleepTrainer(ControlledSleepTrainer):
             raise ValueError("Method 2 training requires the standard Stage 4 Sleep-CoT setup")
         model = self._get_model()
         canonicalize = load_sleep_eval_parser()._canonicalize_label
+        weights = None
+        if self.class_balance_cot_weight:
+            weights = class_balanced_weights(read_audit_table(self.audit_paths["train"], *SPLITS["train"]),
+                                             self.hard_cot_weight)
         audited = {
             key: AuditedSleepSplit(
                 dataset_class(split, EOS_TOKEN=model.get_eos_token()), self.audit_paths[key],
                 model.tokenizer, canonicalize, *SPLITS[key],
+                remove_target_bos=self.v2, class_weights=weights,
             )
             for key, split in (("train", "train"), ("val", "validation"))
         }
@@ -83,17 +133,29 @@ class Method2SleepTrainer(ControlledSleepTrainer):
         optimizer = self._get_optimizer(batch_size, lr_encoder, lr_projector, lr_base)
         train_loader = self._merge_data_loaders([audited["train"]], True, batch_size, PATCH_SIZE)
         val_loader = self._merge_data_loaders([audited["val"]], False, 1, PATCH_SIZE)
+        sentinel = []
+        if self.v2:
+            examples = {}
+            for index in range(len(audited["val"])):
+                sample = audited["val"][index]
+                examples.setdefault(SOURCE_STAGES[sample["label"]], sample)
+                if len(examples) == len(STAGE_NAMES):
+                    break
+            sentinel = [examples[stage] for stage in STAGE_NAMES]
         steps = num_epochs * len(train_loader)
         scheduler = get_linear_schedule_with_warmup(optimizer, int(WARMUP_FRAC * steps), steps)
         print(f"Stage 4 Method 2: batch_size={batch_size}, epoch cap={num_epochs}, "
               f"scheduler_steps={steps}, early_stop_metric={self.early_stop_metric}")
 
-        best = {metric: {"value": math.inf, "epoch": None} for metric in SELECTIONS}
+        selections = V2_SELECTIONS if self.v2 else SELECTIONS
+        best = {metric: {"value": math.inf, "epoch": None} for metric in selections}
         patience_loss, stale_epochs = math.inf, 0
         history = Path(self.results_dir) / stage_name / "checkpoints" / "method2_loss_history.csv"
         with history.open("w", encoding="utf-8", newline="") as stream:
             fields = ("epoch", "train_total_loss", "val_total_loss", "val_cot_loss",
                       "val_clean_cot_loss", "val_ans_loss")
+            if self.v2:
+                fields += ("val_clean_total_loss",)
             writer = csv.DictWriter(stream, fieldnames=fields)
             writer.writeheader()
             for epoch in range(1, num_epochs + 1):
@@ -121,15 +183,19 @@ class Method2SleepTrainer(ControlledSleepTrainer):
                 stream.flush()
                 print(f"Epoch {epoch} train_total_loss={train_loss:.6f} "
                       + " ".join(f"{key}={value:.6f}" for key, value in val.items()))
-                for metric, name in SELECTIONS.items():
+                refreshed = False
+                for metric, name in selections.items():
                     value = val[f"val_{metric}"]
                     if value < best[metric]["value"]:
                         self._save_checkpoint(
                             stage_name, epoch, value, optimizer, scheduler, checkpoint_name=f"{name}.pt"
                         )
                         best[metric] = {"value": value, "epoch": epoch}
+                        refreshed = True
                         print(f"Saved {name}.pt (epoch {epoch}, {metric}={value:.6f})")
 
+                if sentinel and (epoch == 1 or refreshed):
+                    self._generation_sentinel(sentinel, epoch)
                 monitored = val[f"val_{self.early_stop_metric}"]
                 if monitored + 1e-4 < patience_loss:
                     patience_loss, stale_epochs = monitored, 0
@@ -138,6 +204,11 @@ class Method2SleepTrainer(ControlledSleepTrainer):
                     if stale_epochs >= EARLY_STOP_PAT:
                         print(f"Early stop at epoch {epoch} on {self.early_stop_metric}")
                         break
+        if self.v2 and best["clean_total_loss"]["epoch"] == best["total_loss"]["epoch"]:
+            # Both files were written during training so either selection could later diverge.
+            # The completed experiment needs only one copy when they select the same epoch.
+            (history.parent / "best_total_loss.pt").unlink()
+            print(f"Both v2 criteria selected epoch {best['total_loss']['epoch']}; kept best_clean_total_loss.pt.")
         return best
 
 
@@ -166,16 +237,25 @@ def run_method2(cfg, csv_path):
                                    "hard_cot_weight", "ans_loss_weight", "early_stop_metric")
     }
     settings["data_sha256"] = data_hashes
+    if cfg["method2_v2"]:
+        settings.update({key: cfg[key] for key in ("method2_v2", "class_balance_cot_weight", "loss_norm_mode")})
     manifest = cfg["exp_dir"] / "method2_training.json"
     state = json.loads(manifest.read_text(encoding="utf-8")) if manifest.is_file() else None
     if state and state["settings"] != settings:
         raise ValueError("Existing Method 2 checkpoints use different settings/data. Choose a fresh output directory.")
     if not state and cfg["eval_only"]:
         raise FileNotFoundError(f"Method 2 training has not completed: {manifest}")
+    if cfg["method2_v2"] and not state and cfg["exp_dir"].exists() and any(
+        path.name != "run.log" for path in cfg["exp_dir"].iterdir()
+    ):
+        raise FileExistsError(f"Incomplete v2 results exist in {cfg['exp_dir']}. Choose a fresh --exp_name.")
 
     init_checkpoint = None
     if not state:
         init_checkpoint = resolve_checkpoint_path(cfg["m4_ckpt"], revision=cfg["m4_revision"])
+        if cfg["method2_v2"]:
+            # Claim the stage before model initialization so two launchers cannot share its checkpoints.
+            (cfg["exp_dir"] / STAGE_NAME).mkdir(parents=True, exist_ok=False)
     if state and cfg["skip_post_eval"]:
         print(f"Training already complete: {manifest}")
         return
@@ -184,6 +264,8 @@ def run_method2(cfg, csv_path):
         hard_cot_weight=cfg["hard_cot_weight"],
         ans_loss_weight=cfg["ans_loss_weight"],
         early_stop_metric=cfg["early_stop_metric"],
+        v2=cfg["method2_v2"], class_balance_cot_weight=cfg["class_balance_cot_weight"],
+        loss_norm_mode=cfg["loss_norm_mode"],
         exp_name=cfg["exp_name"], exp_results_dir=cfg["exp_dir"], init_ckpt_path=init_checkpoint,
         expect_lora=False, load_lora=False, seed=cfg["seed"], llm_id=cfg["llm_id"],
         device=cfg["device"], gradient_checkpointing=True, sleep_stats_unit="uv",
@@ -194,4 +276,10 @@ def run_method2(cfg, csv_path):
         write_json(manifest, state)
     if not cfg["skip_post_eval"]:
         gc.collect()
-        evaluate_checkpoints(trainer, cfg["exp_dir"], cfg["base_dir"], csv_path, state["best"])
+        if cfg["method2_v2"]:
+            from experiment.uv_fix.method2_v2_evaluation import evaluate_v2_checkpoints
+
+            evaluate_v2_checkpoints(trainer, cfg["exp_dir"], cfg["base_dir"], csv_path,
+                                    state["best"], cfg["eval_batch_size"])
+        else:
+            evaluate_checkpoints(trainer, cfg["exp_dir"], cfg["base_dir"], csv_path, state["best"])

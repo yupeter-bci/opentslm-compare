@@ -105,12 +105,11 @@ def target_bos_id(model, gold, parser):
     return token_id
 
 
-def generate_with_bos(model, batch, bos, config, *, check_padding=False):
-    prompt, mask = model.pad_and_apply_batch(batch)
+def left_pad_prompt(prompt, mask, check_padding=False):
     batch_size, width, hidden = prompt.shape
     if batch_size > 1 or check_padding:
-        # OpenTSLM returns right-padded prefixes. Move each real prefix to the right
-        # so target BOS is the last attended position for every window.
+        # OpenTSLM returns right-padded prefixes. Move the valid tokens to the right
+        # so the last attended position is at the same index for every window.
         padded_width = width + int(check_padding)
         offsets = padded_width - mask.sum(dim=1, keepdim=True, dtype=torch.long)
         positions = torch.arange(padded_width, device=prompt.device)[None, :] - offsets
@@ -118,21 +117,49 @@ def generate_with_bos(model, batch, bos, config, *, check_padding=False):
         source = positions.clamp_min(0).unsqueeze(-1).expand(-1, -1, hidden)
         prompt = prompt.gather(1, source).masked_fill(~attended.unsqueeze(-1), 0)
         mask = attended.to(dtype=mask.dtype)
+    return prompt, mask
 
+
+def greedy_config(model):
+    config = deepcopy(model.llm.generation_config)
+    config.num_beams = 1
+    config.temperature = None
+    config.top_p = None
+    return config
+
+
+def generation_options(model, config):
+    eos = model.tokenizer.eos_token_id
+    return dict(generation_config=config, do_sample=False, use_cache=True, pad_token_id=eos, eos_token_id=eos)
+
+
+class LeftPaddedNativeGeneration:
+    """Run the original OpenTSLMSP.generate with only its batch padding adapted."""
+
+    generate = OpenTSLMSP.generate
+
+    def __init__(self, model, check_padding):
+        self.model = model
+        self.llm = model.llm
+        self.tokenizer = model.tokenizer
+        self.check_padding = check_padding
+
+    def pad_and_apply_batch(self, batch):
+        prompt, mask = self.model.pad_and_apply_batch(batch)
+        return left_pad_prompt(prompt, mask, self.check_padding)
+
+
+def generate_with_bos(model, batch, bos, config, *, check_padding=False):
+    prompt, mask = left_pad_prompt(*model.pad_and_apply_batch(batch), check_padding=check_padding)
     # Transformers derives position IDs from the attention-mask cumulative sum
     # on each decoding step, so left padding does not shift a window's real tokens.
     ids = torch.full((1, 1), bos, dtype=torch.long, device=prompt.device)
-    bos_embed = model.llm.get_input_embeddings()(ids).expand(batch_size, -1, -1)
-    eos = model.tokenizer.eos_token_id
+    bos_embed = model.llm.get_input_embeddings()(ids).expand(prompt.shape[0], -1, -1)
     generated = model.llm.generate(
         inputs_embeds=torch.cat((prompt, bos_embed), dim=1),
         attention_mask=torch.cat((mask, torch.ones_like(mask[:, :1])), dim=1),
-        generation_config=config,
-        do_sample=False,
-        use_cache=True,
-        pad_token_id=eos,
-        eos_token_id=eos,
         max_new_tokens=MAX_NEW_TOKENS,
+        **generation_options(model, config),
     )
     return model.tokenizer.batch_decode(generated, skip_special_tokens=True)
 
@@ -142,12 +169,16 @@ def decode_windows(model, test, start, stop, bos, config, *, check_padding=False
         [test[index].copy() for index in range(start, stop)], patch_size=PATCH_SIZE
     )
     try:
+        if bos is None:
+            native = model if len(batch) == 1 and not check_padding else LeftPaddedNativeGeneration(model, check_padding)
+            return native.generate(batch, max_new_tokens=MAX_NEW_TOKENS, **generation_options(model, config))
         return generate_with_bos(model, batch, bos, config, check_padding=check_padding)
     except torch.cuda.OutOfMemoryError as error:
         size = stop - start
-        advice = f"Retry with --batch_size {max(1, size // 2)}" if size > 1 else "Free GPU memory before retrying"
+        flag = "--eval_batch_size" if bos is None else "--batch_size"
+        advice = f"Retry with {flag} {max(1, size // 2)}" if size > 1 else "Free GPU memory before retrying"
         raise RuntimeError(f"CUDA OOM at window {start + 1} (batch_size={size}). {advice}. "
-                           "Use a fresh --output_dir if the interrupted run created one.") from error
+                           "Partial raw predictions may be present in the run directory.") from error
 
 
 def first_two_match(reference, generated, backend):
@@ -163,7 +194,7 @@ def first_two_match(reference, generated, backend):
     return matches
 
 
-def check_batching(model, test, count, batch_size, bos, config, skip):
+def check_batching(model, test, count, batch_size, bos, config, skip=False, *, allow_sdpa=True):
     size = min(count, batch_size)
     if size == 1:
         return size, [], "single-window"
@@ -176,7 +207,7 @@ def check_batching(model, test, count, batch_size, bos, config, skip):
     reference = [decode_windows(model, test, i, i + 1, bos, config)[0] for i in range(2)]
     decoder = model.llm.get_base_model()
     set_attention = getattr(decoder, "set_attn_implementation", None)
-    if set_attention is not None:
+    if allow_sdpa and set_attention is not None:
         try:
             set_attention("sdpa")
         except (ValueError, RuntimeError) as error:
@@ -216,7 +247,8 @@ def verify_test_order(dataset, baseline_rows, count):
 
 
 def generate_predictions(path, model, test, count, batch_size, bos, config, first_outputs):
-    with path.open("x", encoding="utf-8", newline="\n") as stream, tqdm(total=count, desc="Mode B", unit="window") as progress:
+    label = "Native generation" if bos is None else "Mode B"
+    with path.open("x", encoding="utf-8", newline="\n") as stream, tqdm(total=count, desc=label, unit="window") as progress:
         start = 0
         while start < count:
             if start == 0 and first_outputs:
@@ -247,6 +279,7 @@ def evaluate_predictions(exp_dir, signal_rows, raw_rows, epoch):
     raw_outputs = [row["generated"] for row in raw_rows]
     stats["answer_separator_hits"] = sum(ANSWER_SEPARATOR in text for text in raw_outputs)
     stats["mean_rationale_words"] = mean(len(row["rationale"].split()) for row in records)
+    stats["mean_generated_words"] = mean(len(text.split()) for text in raw_outputs)
     stats["unique_raw_outputs"] = len(set(raw_outputs))
     counts = Counter(row["pred"] if row["pred"] in CANONICAL_5_CLASSES else "<OOV>" for row in records)
     stats["prediction_counts"] = {key: counts[key] for key in (*CANONICAL_5_CLASSES, "<OOV>")}
@@ -265,7 +298,6 @@ def proportion(count, total):
 
 
 def comparison_markdown(baseline, probe):
-    runs = (baseline, probe)
     runtime = probe["runtime"]
     lines = [
         "# Sleep-CoT Method 2 · Full BOS Probe",
@@ -276,44 +308,59 @@ def comparison_markdown(baseline, probe):
         f"batch check: {runtime['batch_check']}, generation time: {runtime['generation_seconds']:.1f}s.",
         "The UV column uses the original stored baseline generations on the same windows.",
         "",
+    ]
+    return "\n".join(lines + comparison_tables({"sleep_from_m4_uv": baseline, "Mode B": probe})) + "\n"
+
+
+def comparison_tables(comparisons, *, include_v2_metrics=False):
+    runs = list(comparisons.values())
+    columns = " | ".join(comparisons)
+    separator = "|---|" + "---:|" * len(runs)
+    lines = [
         "## Table 1 · Overall results and generation coverage",
         "",
-        "| Metric | sleep_from_m4_uv | Mode B |",
-        "|---|---:|---:|",
+        f"| Metric | {columns} |",
+        separator,
     ]
     for label, key, fmt in (
         ("Accuracy", "accuracy", ".2%"), ("Macro-F1", "macro_f1", ".4f"),
         ("N3 Recall", "n3_recall", ".2%"), ("Hard contradiction rate", "contradiction_rate", ".2%"),
         ("Mean rationale words", "mean_rationale_words", ".2f"),
     ):
-        lines.append(f"| {label} | {baseline[key]:{fmt}} | {probe[key]:{fmt}} |")
+        lines.append(f"| {label} | {' | '.join(format(run[key], fmt) for run in runs)} |")
+    if include_v2_metrics:
+        for label, metric, fmt in (("REM Recall", "recall", ".2%"), ("REM F1", "f1", ".4f")):
+            lines.append(f"| {label} | {' | '.join(format(run['per_class']['REM sleep'][metric], fmt) for run in runs)} |")
+        words = " | ".join(f"{run['mean_generated_words']:.2f}" for run in runs)
+        lines.append(f"| Mean generated words | {words} |")
     for label, key in (("Standard `Answer: ` hits", "answer_separator_hits"), ("Unique raw outputs", "unique_raw_outputs")):
         lines.append(f"| {label} | {' | '.join(proportion(run[key], run['total']) for run in runs)} |")
 
+    stage_columns = " | ".join(f"{name} P / R / F1 | {name} predicted" for name in comparisons)
     lines += ["", "## Table 2 · Per-class scores and prediction counts", "",
-              "| Ground-truth stage | Support | UV P / R / F1 | UV predicted | Mode B P / R / F1 | Mode B predicted |",
-              "|---|---:|---|---:|---|---:|"]
+              f"| Ground-truth stage | Support | {stage_columns} |", "|---|---:|" + "---|---:|" * len(runs)]
     for stage in CANONICAL_5_CLASSES:
         cells = []
         for run in runs:
             prf = " / ".join(f"{run['per_class'][stage][metric]:.4f}" for metric in ("precision", "recall", "f1"))
             cells += [prf, str(run["prediction_counts"][stage])]
-        lines.append(f"| {STAGE_NAMES[stage]} | {probe['per_class'][stage]['support']} | {' | '.join(cells)} |")
-    lines.append(f"| Outside five classes | 0 | — | {baseline['prediction_counts']['<OOV>']} | — | {probe['prediction_counts']['<OOV>']} |")
+        lines.append(f"| {STAGE_NAMES[stage]} | {runs[0]['per_class'][stage]['support']} | {' | '.join(cells)} |")
+    outside = " | ".join(f"— | {run['prediction_counts']['<OOV>']}" for run in runs)
+    lines.append(f"| Outside five classes | 0 | {outside} |")
 
     lines += ["", "## Table 3 · Physical rules and reasoning/classification quadrants", "",
               "R+ denotes zero rule hits, including outputs with sparse reasoning. C+ denotes a correct parsed stage.", "",
-              "| Rule or quadrant | sleep_from_m4_uv | Mode B |", "|---|---:|---:|"]
+              f"| Rule or quadrant | {columns} |", separator]
     for names, key in ((RULE_NAMES, "contradiction_by_rule"), (QUADRANTS, "quadrants")):
         for name in names:
             lines.append(f"| {name} | {' | '.join(proportion(run[key].get(name, 0), run['total']) for run in runs)} |")
 
     lines += ["", "## Table 4 · Hard contradiction rate by true stage", "",
-              "| Ground-truth stage | sleep_from_m4_uv | Mode B |", "|---|---:|---:|"]
+              f"| Ground-truth stage | {columns} |", separator]
     for stage in CANONICAL_5_CLASSES:
         counts = [run["contradictions_by_true_stage"][stage] for run in runs]
         lines.append(f"| {STAGE_NAMES[stage]} | {' | '.join(proportion(row['hard'], row['total']) for row in counts)} |")
-    return "\n".join(lines) + "\n"
+    return lines
 
 
 def save_results(out_dir, baseline_rows, signal_rows, epoch, runtime):
@@ -395,10 +442,7 @@ def main():
     signal_rows = load_test_signal_table(str(csv_path))[:args.max_samples]
     bos = target_bos_id(model, test[0]["answer"], load_sleep_eval_parser())
 
-    config = deepcopy(model.llm.generation_config)
-    config.num_beams = 1
-    config.temperature = None
-    config.top_p = None
+    config = greedy_config(model)
     started = perf_counter()
     with torch.inference_mode():
         batch_size, first_outputs, check_status = check_batching(

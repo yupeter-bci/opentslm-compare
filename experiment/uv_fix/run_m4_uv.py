@@ -38,6 +38,7 @@ from experiment.har_vs_m4.run_compare import (  # noqa: E402
 EXP_NAME = "sleep_from_m4_uv"
 BASELINE_EXP_NAME = "sleep_from_m4"
 METHOD2_EXP_NAME = "sleep_from_m4_uv_m2_w01_l1"
+METHOD2_V2_EXP_NAME = "sleep_from_m4_uv_m2_v2_cb_w02_l025"
 DEFAULT_M4_CKPT = "OpenTSLM/llama-3.2-1b-m4-sp"
 BASELINE_M4_REVISION = "6962a6472641f82fb8ae075b1dcf55ad7cad1b91"
 DEFAULT_LLM = "meta-llama/Llama-3.2-1B"
@@ -60,7 +61,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--exp_name",
         type=str,
         default=None,
-        help=f"Output folder name (default: {EXP_NAME}, or {METHOD2_EXP_NAME} for Method 2)",
+        help="Output folder name (defaults to the selected UV experiment)",
     )
     parser.add_argument(
         "--sleep_stats_unit",
@@ -160,9 +161,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Enable verbose OpenTSLM logging",
     )
     parser.add_argument("--use_method2_loss", action="store_true", help="Enable audit-weighted segment loss")
-    parser.add_argument("--hard_cot_weight", type=float, default=0.1)
-    parser.add_argument("--ans_loss_weight", type=float, default=1.0)
-    parser.add_argument("--early_stop_metric", choices=("total_loss", "ans_loss"), default="ans_loss")
+    parser.add_argument("--method2_v2", action="store_true", help="Use BOS-free target alignment and v2 defaults")
+    parser.add_argument("--class_balance_cot_weight", action=argparse.BooleanOptionalAction, default=None,
+                        help="Normalize CoT weights within each training stage (default on in v2)")
+    parser.add_argument("--hard_cot_weight", type=float, help="CoT weight before any normalization (v1: 0.1, v2: 0.2)")
+    parser.add_argument("--ans_loss_weight", type=float, help="Answer segment weight (v1: 1.0, v2: 0.25)")
+    parser.add_argument("--loss_norm_mode", choices=("legacy", "none"),
+                        help="Cross-segment normalization (v1: legacy, v2: none)")
+    parser.add_argument("--early_stop_metric", choices=("total_loss", "ans_loss", "clean_total_loss"))
+    parser.add_argument("--eval_batch_size", type=int, default=16, help="Maximum GPU batch size for the v2 evaluation")
     parser.add_argument("--audit_dir", type=Path, default=Path("outputs") / "method2_audit")
     return parser
 
@@ -181,7 +188,17 @@ def resolve_m4_uv_config(args: argparse.Namespace) -> Dict[str, Any]:
     )
 
     method2 = args.use_method2_loss
-    exp_name = args.exp_name or (METHOD2_EXP_NAME if method2 else EXP_NAME)
+    v2 = (args.method2_v2 or args.class_balance_cot_weight is not None
+          or args.loss_norm_mode == "none" or args.early_stop_metric == "clean_total_loss")
+    if v2 and not method2:
+        raise ValueError("Method 2 v2 options require --use_method2_loss")
+    default_exp = METHOD2_V2_EXP_NAME if v2 else METHOD2_EXP_NAME if method2 else EXP_NAME
+    exp_name = args.exp_name or default_exp
+    hard_cot_weight = args.hard_cot_weight if args.hard_cot_weight is not None else (0.2 if v2 else 0.1)
+    ans_loss_weight = args.ans_loss_weight if args.ans_loss_weight is not None else (0.25 if v2 else 1.0)
+    loss_norm_mode = args.loss_norm_mode or ("none" if v2 else "legacy")
+    early_stop_metric = args.early_stop_metric or ("clean_total_loss" if v2 else "ans_loss")
+    class_balance = args.class_balance_cot_weight if args.class_balance_cot_weight is not None else v2
     results_root_raw = args.results_root or (
         "outputs" if method2 else (os.environ.get("RESULTS_ROOT") or "results")
     )
@@ -214,14 +231,21 @@ def resolve_m4_uv_config(args: argparse.Namespace) -> Dict[str, Any]:
             path.exists() for path in (Path(m4_ckpt).expanduser(), REPO_ROOT / m4_ckpt)
         ):
             raise ValueError(f"Use {DEFAULT_M4_CKPT} or a local copy of the baseline M4 checkpoint")
-        if not 0 <= args.hard_cot_weight <= 1 or not math.isfinite(args.ans_loss_weight) or args.ans_loss_weight <= 0:
+        if not 0 <= hard_cot_weight <= 1 or not math.isfinite(ans_loss_weight) or ans_loss_weight <= 0:
             raise ValueError("Expected hard_cot_weight in [0, 1] and a finite positive ans_loss_weight")
+        if class_balance and hard_cot_weight == 0:
+            raise ValueError("Class-balanced CoT weights require a positive hard_cot_weight")
         if "LOCAL_RANK" in os.environ or int(os.environ.get("WORLD_SIZE", "1")) > 1:
             raise ValueError("Use a single Python process for the single-GPU Method 2 experiment")
         if len(Path(exp_name).parts) != 1 or Path(exp_name).name != exp_name:
             raise ValueError("Method 2 exp_name must be a folder name")
         protected_dirs = {base_dir, audit_dir, (REPO_ROOT / "results" / EXP_NAME).resolve(),
                           (REPO_ROOT / "results" / BASELINE_EXP_NAME).resolve()}
+        if v2:
+            if args.force_rerun or args.eval_batch_size < 1 or exp_name == METHOD2_EXP_NAME:
+                raise ValueError("Use a fresh v2 output name, positive --eval_batch_size, and omit --force_rerun")
+            protected_dirs.update((REPO_ROOT / root / name).resolve()
+                                  for root in ("outputs", "results") for name in (EXP_NAME, METHOD2_EXP_NAME))
         if exp_name in {EXP_NAME, BASELINE_EXP_NAME} or any(
             exp_dir == path or exp_dir in path.parents or path in exp_dir.parents for path in protected_dirs
         ):
@@ -248,9 +272,13 @@ def resolve_m4_uv_config(args: argparse.Namespace) -> Dict[str, Any]:
         "verbose": args.verbose,
         "use_method2_loss": method2,
         "m4_revision": BASELINE_M4_REVISION if method2 and m4_ckpt == DEFAULT_M4_CKPT else None,
-        "hard_cot_weight": args.hard_cot_weight,
-        "ans_loss_weight": args.ans_loss_weight,
-        "early_stop_metric": args.early_stop_metric,
+        "hard_cot_weight": hard_cot_weight,
+        "ans_loss_weight": ans_loss_weight,
+        "early_stop_metric": early_stop_metric,
+        "method2_v2": v2,
+        "class_balance_cot_weight": class_balance,
+        "loss_norm_mode": loss_norm_mode,
+        "eval_batch_size": args.eval_batch_size,
         "audit_dir": audit_dir,
     }
 
@@ -317,6 +345,9 @@ def run_dry_run(cfg: Dict[str, Any]) -> None:
     if cfg["use_method2_loss"]:
         print(f"• Method 2           : {cfg['audit_dir']}, hard_cot_weight={cfg['hard_cot_weight']}, "
               f"ans_loss_weight={cfg['ans_loss_weight']}, early_stop_metric={cfg['early_stop_metric']}")
+        if cfg["method2_v2"]:
+            print(f"• Method 2 v2        : class_balance={cfg['class_balance_cot_weight']}, "
+                  f"loss_norm_mode={cfg['loss_norm_mode']}, eval_batch_size={cfg['eval_batch_size']}")
     print(f"\n🎉 DRY RUN PASSED! Ready to run `{cfg['exp_name']}` on the 3090 machine.")
 
 
