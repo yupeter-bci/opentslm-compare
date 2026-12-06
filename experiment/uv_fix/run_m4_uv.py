@@ -39,6 +39,7 @@ EXP_NAME = "sleep_from_m4_uv"
 BASELINE_EXP_NAME = "sleep_from_m4"
 METHOD2_EXP_NAME = "sleep_from_m4_uv_m2_w01_l1"
 METHOD2_V2_EXP_NAME = "sleep_from_m4_uv_m2_v2_cb_w02_l025"
+METHOD2_V21_EXP_NAME = "sleep_from_m4_uv_m2_v21_cb_w02_l025_asqrt"
 DEFAULT_M4_CKPT = "OpenTSLM/llama-3.2-1b-m4-sp"
 BASELINE_M4_REVISION = "6962a6472641f82fb8ae075b1dcf55ad7cad1b91"
 DEFAULT_LLM = "meta-llama/Llama-3.2-1B"
@@ -166,6 +167,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
                         help="Normalize CoT weights within each training stage (default on in v2)")
     parser.add_argument("--hard_cot_weight", type=float, help="CoT weight before any normalization (v1: 0.1, v2: 0.2)")
     parser.add_argument("--ans_loss_weight", type=float, help="Answer segment weight (v1: 1.0, v2: 0.25)")
+    parser.add_argument("--ans_class_weight_mode", choices=("none", "inv_sqrt"), default="none",
+                        help="Fit sample-mean-normalized inverse-sqrt answer weights from the training audit")
     parser.add_argument("--loss_norm_mode", choices=("legacy", "none"),
                         help="Cross-segment normalization (v1: legacy, v2: none)")
     parser.add_argument("--early_stop_metric", choices=("total_loss", "ans_loss", "clean_total_loss"))
@@ -188,11 +191,14 @@ def resolve_m4_uv_config(args: argparse.Namespace) -> Dict[str, Any]:
     )
 
     method2 = args.use_method2_loss
+    weighted_answers = args.ans_class_weight_mode == "inv_sqrt"
     v2 = (args.method2_v2 or args.class_balance_cot_weight is not None
-          or args.loss_norm_mode == "none" or args.early_stop_metric == "clean_total_loss")
+          or args.loss_norm_mode == "none" or args.early_stop_metric == "clean_total_loss" or weighted_answers)
     if v2 and not method2:
         raise ValueError("Method 2 v2 options require --use_method2_loss")
     default_exp = METHOD2_V2_EXP_NAME if v2 else METHOD2_EXP_NAME if method2 else EXP_NAME
+    if weighted_answers:
+        default_exp = METHOD2_V21_EXP_NAME
     exp_name = args.exp_name or default_exp
     hard_cot_weight = args.hard_cot_weight if args.hard_cot_weight is not None else (0.2 if v2 else 0.1)
     ans_loss_weight = args.ans_loss_weight if args.ans_loss_weight is not None else (0.25 if v2 else 1.0)
@@ -207,6 +213,16 @@ def resolve_m4_uv_config(args: argparse.Namespace) -> Dict[str, Any]:
         results_root = (REPO_ROOT / results_root).resolve()
 
     exp_dir = (results_root / exp_name).resolve()
+    v21_dir = REPO_ROOT / "outputs" / METHOD2_V21_EXP_NAME
+    if weighted_answers:
+        if exp_dir != v21_dir or exp_name != METHOD2_V21_EXP_NAME:
+            raise ValueError(f"Method 2 v2.1 uses only outputs/{METHOD2_V21_EXP_NAME}")
+        if (class_balance, hard_cot_weight, ans_loss_weight, loss_norm_mode, early_stop_metric) != (
+            True, 0.2, 0.25, "none", "clean_total_loss"
+        ):
+            raise ValueError("Method 2 v2.1 requires the original v2 CoT, loss and checkpoint settings")
+    elif exp_name == METHOD2_V21_EXP_NAME or exp_dir == v21_dir.resolve():
+        raise ValueError("The v2.1 output directory requires --ans_class_weight_mode inv_sqrt")
     base_dir = (
         Path(args.baseline_dir).expanduser().resolve()
         if args.baseline_dir
@@ -246,6 +262,9 @@ def resolve_m4_uv_config(args: argparse.Namespace) -> Dict[str, Any]:
                 raise ValueError("Use a fresh v2 output name, positive --eval_batch_size, and omit --force_rerun")
             protected_dirs.update((REPO_ROOT / root / name).resolve()
                                   for root in ("outputs", "results") for name in (EXP_NAME, METHOD2_EXP_NAME))
+        if weighted_answers:
+            protected_dirs.update((REPO_ROOT / root / METHOD2_V2_EXP_NAME).resolve()
+                                  for root in ("outputs", "results"))
         if exp_name in {EXP_NAME, BASELINE_EXP_NAME} or any(
             exp_dir == path or exp_dir in path.parents or path in exp_dir.parents for path in protected_dirs
         ):
@@ -274,6 +293,7 @@ def resolve_m4_uv_config(args: argparse.Namespace) -> Dict[str, Any]:
         "m4_revision": BASELINE_M4_REVISION if method2 and m4_ckpt == DEFAULT_M4_CKPT else None,
         "hard_cot_weight": hard_cot_weight,
         "ans_loss_weight": ans_loss_weight,
+        "ans_class_weight_mode": args.ans_class_weight_mode,
         "early_stop_metric": early_stop_metric,
         "method2_v2": v2,
         "class_balance_cot_weight": class_balance,
@@ -347,7 +367,8 @@ def run_dry_run(cfg: Dict[str, Any]) -> None:
               f"ans_loss_weight={cfg['ans_loss_weight']}, early_stop_metric={cfg['early_stop_metric']}")
         if cfg["method2_v2"]:
             print(f"• Method 2 v2        : class_balance={cfg['class_balance_cot_weight']}, "
-                  f"loss_norm_mode={cfg['loss_norm_mode']}, eval_batch_size={cfg['eval_batch_size']}")
+                  f"loss_norm_mode={cfg['loss_norm_mode']}, ans_class_weight_mode={cfg['ans_class_weight_mode']}, "
+                  f"eval_batch_size={cfg['eval_batch_size']}")
     print(f"\n🎉 DRY RUN PASSED! Ready to run `{cfg['exp_name']}` on the 3090 machine.")
 
 

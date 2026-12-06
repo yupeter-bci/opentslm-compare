@@ -11,7 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "src")]
 
 from experiment.har_vs_m4.trainer import configure_sleep_dataset_path  # noqa: E402
-from experiment.uv_fix.run_m4_uv import DEFAULT_LLM, METHOD2_V2_EXP_NAME  # noqa: E402
+from experiment.uv_fix.run_m4_uv import DEFAULT_LLM, METHOD2_V2_EXP_NAME, METHOD2_V21_EXP_NAME  # noqa: E402
 from scripts.eval_m2_bos_probe_full import DEFAULT_BASELINE, PREDICTIONS, llama_snapshot, repo_path  # noqa: E402
 
 
@@ -43,8 +43,10 @@ def ensure_audits(audit_dir, exp_dir, sleep_csv, snapshot, log):
                 (Path(scratch) / path.name).replace(path)
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+def main(*, ans_class_weight_mode="none"):
+    weighted_answers = ans_class_weight_mode == "inv_sqrt"
+    version = "v2.1" if weighted_answers else "v2"
+    parser = argparse.ArgumentParser(description=f"Prepare audits, train Method 2 {version}, and score its checkpoints.")
     parser.add_argument("--sleep_csv", default=os.environ.get("SLEEP_COT_CSV"))
     parser.add_argument("--llm_id", default=os.environ.get("LLM_ID"),
                         help="Optional local Llama snapshot directory")
@@ -63,10 +65,13 @@ def main():
             parser.error(f"Required input is missing: {path}")
     snapshot = llama_snapshot(Path(args.llm_id) if args.llm_id and args.llm_id != DEFAULT_LLM else None)
     outputs = ROOT / "outputs"
-    exp_dir = outputs / METHOD2_V2_EXP_NAME
+    exp_name = METHOD2_V21_EXP_NAME if weighted_answers else METHOD2_V2_EXP_NAME
+    exp_dir = outputs / exp_name
     if exp_dir.resolve() != exp_dir:
-        parser.error(f"Expected an independent v2 directory: {exp_dir}")
+        parser.error(f"Expected an independent {version} directory: {exp_dir}")
     audit_dir = outputs / "method2_audit"
+    if weighted_answers and audit_dir.resolve() != audit_dir:
+        parser.error(f"Expected a local audit directory: {audit_dir}")
     exp_dir.mkdir(parents=True, exist_ok=True)
     run_args = [Path("experiment") / "uv_fix" / "run_m4_uv.py", "--use_method2_loss", "--method2_v2",
                 "--class_balance_cot_weight", "--hard_cot_weight", "0.2", "--ans_loss_weight", "0.25",
@@ -74,6 +79,8 @@ def main():
                 "--sleep_stats_unit", "uv", "--batch_size", "4", "--seed", "42", "--gradient_checkpointing",
                 "--sleep_csv", sleep_csv, "--llm_id", snapshot, "--gpu", args.gpu,
                 "--baseline_dir", baseline, "--audit_dir", audit_dir, "--eval_batch_size", args.eval_batch_size]
+    if weighted_answers:
+        run_args += ["--ans_class_weight_mode", ans_class_weight_mode, "--exp_name", exp_name]
     if args.m4_ckpt:
         run_args += ["--m4_ckpt", args.m4_ckpt]
     with (exp_dir / "run.log").open("a", encoding="utf-8", newline="\n") as log:

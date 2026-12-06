@@ -19,6 +19,7 @@ sys.path[:0] = [str(ROOT), str(ROOT / "src")]
 
 import torch  # noqa: E402
 from huggingface_hub import try_to_load_from_cache  # noqa: E402
+from torch.nn.utils.rnn import pad_sequence  # noqa: E402
 from tqdm.auto import tqdm  # noqa: E402
 
 from experiment.har_vs_m4.trainer import (  # noqa: E402
@@ -134,7 +135,7 @@ def generation_options(model, config):
 
 
 class LeftPaddedNativeGeneration:
-    """Run the original OpenTSLMSP.generate with only its batch padding adapted."""
+    """Batch the decoder while preserving the single-window EEG prompt embeddings."""
 
     generate = OpenTSLMSP.generate
 
@@ -145,7 +146,12 @@ class LeftPaddedNativeGeneration:
         self.check_padding = check_padding
 
     def pad_and_apply_batch(self, batch):
-        prompt, mask = self.model.pad_and_apply_batch(batch)
+        # Encode/project each EEG window as in the single-window reference. Changing
+        # those kernel shapes can change the bf16 embeddings before decoding begins.
+        prompts, masks = zip(*(self.model.pad_and_apply_batch([sample]) for sample in batch))
+        prompt = pad_sequence([row.squeeze(0) for row in prompts], batch_first=True)
+        mask = pad_sequence([row.squeeze(0) for row in masks], batch_first=True)
+        # Let Transformers recompute mask-relative position IDs at each cached step.
         return left_pad_prompt(prompt, mask, self.check_padding)
 
 
@@ -202,7 +208,10 @@ def check_batching(model, test, count, batch_size, bos, config, skip=False, *, a
         print("Batch parity check skipped by request; using eager attention.", flush=True)
         return size, [], "skipped"
 
-    print(f"Checking the first two complete generations against a batch of {size} (including left padding).", flush=True)
+    print(f"Checking the first two complete generations against a batch of {size}.", flush=True)
+    # For native decoding, check and reuse the real production batch. The BOS
+    # probe still adds an extra masked column to explicitly exercise its padding.
+    check_padding = bos is not None
     started = perf_counter()
     reference = [decode_windows(model, test, i, i + 1, bos, config)[0] for i in range(2)]
     decoder = model.llm.get_base_model()
@@ -214,14 +223,14 @@ def check_batching(model, test, count, batch_size, bos, config, skip=False, *, a
             print(f"SDPA setup unavailable, using eager attention: {error}", flush=True)
             set_attention("eager")
         if decoder.config._attn_implementation == "sdpa":
-            generated = decode_windows(model, test, 0, size, bos, config, check_padding=True)
+            generated = decode_windows(model, test, 0, size, bos, config, check_padding=check_padding)
             if first_two_match(reference, generated, "SDPA"):
                 print(f"SDPA batch check passed in {perf_counter() - started:.1f}s; reusing first batch.", flush=True)
                 return size, generated, "passed-sdpa"
             print("Retrying the batch check with eager attention.", flush=True)
             set_attention("eager")
 
-    generated = decode_windows(model, test, 0, size, bos, config, check_padding=True)
+    generated = decode_windows(model, test, 0, size, bos, config, check_padding=check_padding)
     if first_two_match(reference, generated, "eager"):
         print(f"Eager batch check passed in {perf_counter() - started:.1f}s; reusing first batch.", flush=True)
         return size, generated, "passed-eager"

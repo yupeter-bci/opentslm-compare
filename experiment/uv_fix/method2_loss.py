@@ -28,9 +28,11 @@ class Method2Target:
     ans_mask: torch.Tensor
     hard: bool
     cot_weight: float | None = None
+    answer_weight: float | None = None
 
 
-def encode_target(tokenizer, target, hard, canonicalize, *, remove_target_bos=False, cot_weight=None):
+def encode_target(tokenizer, target, hard, canonicalize, *, remove_target_bos=False,
+                  cot_weight=None, answer_weight=None):
     eos = tokenizer.eos_token
     if not eos or not target.endswith(eos):
         raise ValueError("Expected the original training target to end with the tokenizer EOS")
@@ -69,6 +71,7 @@ def encode_target(tokenizer, target, hard, canonicalize, *, remove_target_bos=Fa
         torch.tensor(ans_mask, dtype=torch.bool),
         hard,
         cot_weight,
+        answer_weight,
     ), lengths
 
 
@@ -135,11 +138,35 @@ def class_balanced_weights(rows, hard_cot_weight):
     return weights
 
 
+def inverse_sqrt_answer_weights(train_rows):
+    """Fit answer weights on the original training audit with a sample mean of one."""
+    expected = {
+        "Wake": 0.7119,
+        "Non-REM stage 1": 2.0401,
+        "Non-REM stage 2": 0.9108,
+        "Non-REM stage 3": 1.6128,
+        "REM sleep": 1.3445,
+    }
+    counts = Counter(row["gt_stage"] for row in train_rows.values())
+    if set(counts) != set(expected) or counts.total() != 7434:
+        raise ValueError("Inverse-sqrt answer weights require the original 7,434-row five-stage training audit")
+    raw = {stage: 1.0 / math.sqrt(count) for stage, count in counts.items()}
+    mean = math.fsum(counts[stage] * weight for stage, weight in raw.items()) / counts.total()
+    weights = {stage: raw[stage] / mean for stage in expected}
+    for stage, weight in weights.items():
+        if not math.isclose(weight, expected[stage], rel_tol=0.0, abs_tol=1e-4):
+            raise ValueError(f"Unexpected inverse-sqrt answer weight for {stage}: {weight:.8f}")
+    sample_mean = math.fsum(counts[stage] * weight for stage, weight in weights.items()) / counts.total()
+    if not math.isclose(sample_mean, 1.0, rel_tol=0.0, abs_tol=1e-12):
+        raise ValueError(f"Inverse-sqrt answer weights have sample mean {sample_mean:.12f} instead of 1")
+    return weights
+
+
 class AuditedSleepSplit(Dataset):
     """Keep split-local indices attached to their targets through the shuffled DataLoader."""
 
     def __init__(self, dataset, path, tokenizer, canonicalize, expected_rows, expected_hard,
-                 *, remove_target_bos=False, class_weights=None):
+                 *, remove_target_bos=False, class_weights=None, answer_weights=None):
         if len(dataset) != expected_rows:
             raise ValueError(f"{path}: expected {expected_rows} dataset samples, got {len(dataset)}")
         rows = read_audit_table(path, expected_rows, expected_hard)
@@ -153,6 +180,7 @@ class AuditedSleepSplit(Dataset):
                     tokenizer, sample["answer"], hard, canonicalize,
                     remove_target_bos=remove_target_bos,
                     cot_weight=class_weights[row["gt_stage"]][hard] if class_weights is not None else None,
+                    answer_weight=answer_weights[row["gt_stage"]] if answer_weights is not None else None,
                 )
                 check_audit_sample(sample, row, lengths)
             except (ValueError, KeyError) as error:
@@ -174,10 +202,11 @@ class SegmentLosses:
     cot: torch.Tensor
     answer: torch.Tensor
     w_phys: torch.Tensor
+    weighted_answer: torch.Tensor
 
 
 def segment_losses(logits, labels, cot_mask, ans_mask, hard, hard_cot_weight, ans_loss_weight,
-                   *, cot_weights=None, loss_norm_mode="legacy"):
+                   *, cot_weights=None, answer_weights=None, loss_norm_mode="legacy"):
     shifted_labels = labels[:, 1:]
     cot_mask, ans_mask = cot_mask[:, 1:], ans_mask[:, 1:]
     valid = shifted_labels.ne(-100)
@@ -190,10 +219,11 @@ def segment_losses(logits, labels, cot_mask, ans_mask, hard, hard_cot_weight, an
     answer = (token_losses * ans_mask).sum(dim=1) / ans_mask.sum(dim=1)
     w_phys = torch.where(hard, hard_cot_weight, 1.0) if cot_weights is None else cot_weights
     w_phys = w_phys.to(dtype=cot.dtype)
-    total = w_phys * cot + ans_loss_weight * answer
+    weighted_answer = answer if answer_weights is None else answer_weights.to(dtype=answer.dtype) * answer
+    total = w_phys * cot + ans_loss_weight * weighted_answer
     if loss_norm_mode == "legacy":
         total = total / (1.0 + ans_loss_weight)
-    return SegmentLosses(total, cot, answer, w_phys)
+    return SegmentLosses(total, cot, answer, w_phys, weighted_answer)
 
 
 def pack_v2_sequences(prompt_embeds, prompt_mask, target_embeds, target_ids, target_lengths, cot, ans):
@@ -229,6 +259,9 @@ def compute_method2_loss(model, batch, hard_cot_weight, ans_loss_weight,
     weights = None
     if targets[0].cot_weight is not None:
         weights = torch.tensor([target.cot_weight for target in targets], device=device)
+    answer_weights = None
+    if targets[0].answer_weight is not None:
+        answer_weights = torch.tensor([target.answer_weight for target in targets], device=device)
 
     target_embeds = model.llm.get_input_embeddings()(token_ids)
     if align_prompt_boundary:
@@ -252,5 +285,5 @@ def compute_method2_loss(model, batch, hard_cot_weight, ans_loss_weight,
     )
     return segment_losses(
         output.logits, labels, cot, ans, hard, hard_cot_weight, ans_loss_weight,
-        cot_weights=weights, loss_norm_mode=loss_norm_mode,
+        cot_weights=weights, answer_weights=answer_weights, loss_norm_mode=loss_norm_mode,
     )

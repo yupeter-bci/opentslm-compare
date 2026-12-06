@@ -14,6 +14,7 @@ import torch
 from experiment.har_vs_m4.trainer import STAGE_NAME
 from experiment.uv_fix.evaluate_m4_uv import export_records_csv, load_test_signal_table
 from experiment.uv_fix.method2_trainer import V2_SELECTIONS, write_json
+from experiment.uv_fix.run_m4_uv import METHOD2_V2_EXP_NAME, METHOD2_V21_EXP_NAME
 from opentslm.time_series_datasets.sleep.SleepEDFCoTQADataset import SleepEDFCoTQADataset
 from scripts.eval_m2_bos_probe_full import (
     PREDICTIONS,
@@ -140,9 +141,10 @@ def _prepare_decoder(model):
 
 def _generate_checkpoint(model, test, predictions, eval_batch_size):
     decoder = _prepare_decoder(model)
-    print(f"V2 native evaluation: device={model.device}, dtype={model.llm.get_input_embeddings().weight.dtype}, "
+    dtype = str(model.llm.get_input_embeddings().weight.dtype)
+    print(f"V2 native evaluation: device={model.device}, dtype={dtype}, "
           f"use_cache={model.llm.config.use_cache}, gradient_checkpointing={decoder.is_gradient_checkpointing}, "
-          f"batch_size={eval_batch_size}, attention=eager", flush=True)
+          f"batch_size={eval_batch_size}, attention=eager, prompt_encoding=single-window", flush=True)
     config = greedy_config(model)
     started = perf_counter()
     with torch.inference_mode():
@@ -151,7 +153,9 @@ def _generate_checkpoint(model, test, predictions, eval_batch_size):
         )
         generate_predictions(predictions, model, test, TEST_SIZE, batch, None, config, first_outputs)
     return {"batch_size": batch, "attention": "eager", "batch_check": check_status,
-            "generation_seconds": perf_counter() - started}
+            "dtype": dtype, "use_cache": model.llm.config.use_cache,
+            "gradient_checkpointing": decoder.is_gradient_checkpointing,
+            "prompt_encoding": "single-window", "generation_seconds": perf_counter() - started}
 
 
 def evaluate_checkpoint(load_model, test, signals, out_dir, criterion, best, eval_batch_size, existing):
@@ -201,11 +205,16 @@ def _training_history(exp_dir):
 
 def _training_table(history, best):
     fields = ("train_total_loss", "val_total_loss", "val_clean_total_loss", "val_cot_loss", "val_clean_cot_loss", "val_ans_loss")
+    weighted_answers = "val_ans_loss_unweighted" in history[0]
+    if weighted_answers:
+        fields += ("val_ans_loss_unweighted",)
     lines = ["", "## Training curve summary", "",
              f"Trained through epoch {history[-1]['epoch']}. "
              f"Best clean-total loss {best['clean_total_loss']['value']:.6f} at epoch {best['clean_total_loss']['epoch']}. "
-             f"Best total loss {best['total_loss']['value']:.6f} at epoch {best['total_loss']['epoch']}.",
-             "", f"| Epoch | {' | '.join(fields)} |", "|" + "---:|" * (len(fields) + 1)]
+             f"Best total loss {best['total_loss']['value']:.6f} at epoch {best['total_loss']['epoch']}."]
+    if weighted_answers:
+        lines += ["", "`val_ans_loss` uses the fixed training-set class weights."]
+    lines += ["", f"| Epoch | {' | '.join(fields)} |", "|" + "---:|" * (len(fields) + 1)]
     for row in history:
         lines.append(f"| {row['epoch']} | {' | '.join(f'{row[field]:.6f}' for field in fields)} |")
     return lines
@@ -265,14 +274,33 @@ def evaluate_v2_run(exp_dir, baseline_dir, csv_path, best, eval_batch_size, eos_
         else:
             notes.append(f"{name} selected epoch {epoch}. Scored recovered predictions; generation timing is unavailable.")
 
-    lines = ["# Sleep-CoT Method 2 v2 vs `sleep_from_m4_uv`", "",
-             "Evaluated 930 windows in the original test order. V2 uses native greedy generation with eager attention.",
+    v21 = exp_dir.name == METHOD2_V21_EXP_NAME
+    version = "v2.1" if v21 else "v2"
+    references = {}
+    if v21:
+        reference_path = exp_dir.parent / METHOD2_V2_EXP_NAME / summary_path.name
+        reference = _read_summary(reference_path)
+        if reference:
+            v2_baseline = reference.get("baseline", {})
+            v2_clean = reference.get("evaluations", {}).get(clean_name, {})
+            if v2_clean.get("total") == TEST_SIZE and v2_baseline.get("cm") == baseline["cm"]:
+                references[f"v2 {clean_name}"] = v2_clean
+                notes.append("The v2 reference uses its stored clean-total checkpoint scores.")
+            else:
+                print(f"WARNING: Skipping v2 reference with incompatible scores at {reference_path}", flush=True)
+
+    lines = [f"# Sleep-CoT Method 2 {version} vs `sleep_from_m4_uv`", "",
+             f"Evaluated {TEST_SIZE} windows in the original test order. {version} uses native greedy generation with eager attention.",
              "The UV baseline column uses the original stored predictions.", *notes, ""]
-    columns = {"sleep_from_m4_uv": baseline, **evaluations}
+    current = {f"v2.1 {name}": stats for name, stats in evaluations.items()} if v21 else evaluations
+    columns = {"sleep_from_m4_uv": baseline, **references, **current}
     report = "\n".join(lines + comparison_tables(columns, include_v2_metrics=True) + _training_table(history, best)) + "\n"
     report_path.write_text(report, encoding="utf-8")
-    write_json(summary_path, {"baseline": baseline, "evaluations": evaluations, "checkpoint_selection": best,
-                              "training_history": history})
+    report_data = {"baseline": baseline, "evaluations": evaluations, "checkpoint_selection": best,
+                   "training_history": history}
+    if v21:
+        report_data["references"] = references
+    write_json(summary_path, report_data)
     print(report, flush=True)
     print(f"Comparison saved to {report_path}", flush=True)
 

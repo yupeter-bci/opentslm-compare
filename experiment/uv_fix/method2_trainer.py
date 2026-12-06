@@ -19,7 +19,13 @@ from experiment.har_vs_m4.trainer import (
     load_sleep_eval_parser,
     resolve_checkpoint_path,
 )
-from experiment.uv_fix.method2_loss import AuditedSleepSplit, class_balanced_weights, compute_method2_loss, read_audit_table
+from experiment.uv_fix.method2_loss import (
+    AuditedSleepSplit,
+    class_balanced_weights,
+    compute_method2_loss,
+    inverse_sqrt_answer_weights,
+    read_audit_table,
+)
 from opentslm.model_config import EARLY_STOP_PAT, GRAD_CLIP_NORM, PATCH_SIZE, WARMUP_FRAC
 from opentslm.time_series_datasets.sleep.SleepEDFCoTQADataset import SleepEDFCoTQADataset
 from opentslm.time_series_datasets.util import extend_time_series_to_match_patch_size_and_aggregate
@@ -32,13 +38,14 @@ V2_SELECTIONS = {"clean_total_loss": "best_clean_total_loss", "total_loss": "bes
 
 class Method2SleepTrainer(ControlledSleepTrainer):
     def __init__(self, *, audit_paths, hard_cot_weight, ans_loss_weight, early_stop_metric,
-                 v2=False, class_balance_cot_weight=False, loss_norm_mode="legacy", **kwargs):
+                 v2=False, cot_class_weights=None, answer_class_weights=None, loss_norm_mode="legacy", **kwargs):
         self.audit_paths = audit_paths
         self.hard_cot_weight = hard_cot_weight
         self.ans_loss_weight = ans_loss_weight
         self.early_stop_metric = early_stop_metric
         self.v2 = v2
-        self.class_balance_cot_weight = class_balance_cot_weight
+        self.cot_class_weights = cot_class_weights
+        self.answer_class_weights = answer_class_weights
         self.loss_norm_mode = loss_norm_mode
         super().__init__(**kwargs)
 
@@ -51,22 +58,26 @@ class Method2SleepTrainer(ControlledSleepTrainer):
     @torch.no_grad()
     def _validate_method2(self, loader):
         self.model.eval()
-        sums = torch.zeros(5 if self.v2 else 4, device=self.device)
+        track_unweighted = self.answer_class_weights is not None
+        sums = torch.zeros(4 + self.v2 + track_unweighted, device=self.device)
         for batch in tqdm(loader, desc="Validating Method 2"):
             loss = self._batch_losses(batch)
             clean = torch.tensor(
                 [not sample["method2_target"].hard for sample in batch], device=self.device
             )
             parts = [
-                loss.total.sum(), loss.cot.sum(), (loss.cot * clean).sum(), loss.answer.sum(),
+                loss.total.sum(), loss.cot.sum(), (loss.cot * clean).sum(), loss.weighted_answer.sum(),
             ]
             if self.v2:
-                clean_total = loss.cot + self.ans_loss_weight * loss.answer
+                # Keep v2's clean-only CoT term and use the same answer weights as training.
+                clean_total = loss.cot + self.ans_loss_weight * loss.weighted_answer
                 if self.loss_norm_mode == "legacy":
                     clean_total = clean_total / (1.0 + self.ans_loss_weight)
                 parts.append((clean_total * clean).sum())
+            if track_unweighted:
+                parts.append(loss.answer.sum())
             sums += torch.stack(parts)
-        total, cot, clean_cot, answer, *clean_total = sums.tolist()
+        total, cot, clean_cot, answer, *extra = sums.tolist()
         expected, hard = SPLITS["val"]
         values = {
             "val_total_loss": total / expected,
@@ -75,7 +86,9 @@ class Method2SleepTrainer(ControlledSleepTrainer):
             "val_ans_loss": answer / expected,
         }
         if self.v2:
-            values["val_clean_total_loss"] = clean_total[0] / (expected - hard)
+            values["val_clean_total_loss"] = extra[0] / (expected - hard)
+        if track_unweighted:
+            values["val_ans_loss_unweighted"] = extra[-1] / expected
         return values
 
     @torch.inference_mode()
@@ -114,15 +127,12 @@ class Method2SleepTrainer(ControlledSleepTrainer):
             raise ValueError("Method 2 training requires the standard Stage 4 Sleep-CoT setup")
         model = self._get_model()
         canonicalize = load_sleep_eval_parser()._canonicalize_label
-        weights = None
-        if self.class_balance_cot_weight:
-            weights = class_balanced_weights(read_audit_table(self.audit_paths["train"], *SPLITS["train"]),
-                                             self.hard_cot_weight)
         audited = {
             key: AuditedSleepSplit(
                 dataset_class(split, EOS_TOKEN=model.get_eos_token()), self.audit_paths[key],
                 model.tokenizer, canonicalize, *SPLITS[key],
-                remove_target_bos=self.v2, class_weights=weights,
+                remove_target_bos=self.v2, class_weights=self.cot_class_weights,
+                answer_weights=self.answer_class_weights,
             )
             for key, split in (("train", "train"), ("val", "validation"))
         }
@@ -156,6 +166,8 @@ class Method2SleepTrainer(ControlledSleepTrainer):
                       "val_clean_cot_loss", "val_ans_loss")
             if self.v2:
                 fields += ("val_clean_total_loss",)
+            if self.answer_class_weights is not None:
+                fields += ("val_ans_loss_unweighted",)
             writer = csv.DictWriter(stream, fieldnames=fields)
             writer.writeheader()
             for epoch in range(1, num_epochs + 1):
@@ -239,10 +251,15 @@ def run_method2(cfg, csv_path):
     settings["data_sha256"] = data_hashes
     if cfg["method2_v2"]:
         settings.update({key: cfg[key] for key in ("method2_v2", "class_balance_cot_weight", "loss_norm_mode")})
+    weighted_answers = cfg["ans_class_weight_mode"] == "inv_sqrt"
+    if weighted_answers:
+        settings["ans_class_weight_mode"] = cfg["ans_class_weight_mode"]
     manifest = cfg["exp_dir"] / "method2_training.json"
     state = json.loads(manifest.read_text(encoding="utf-8")) if manifest.is_file() else None
     if state and state["settings"] != settings:
         raise ValueError("Existing Method 2 checkpoints use different settings/data. Choose a fresh output directory.")
+    if state and not state.get("best"):
+        raise FileExistsError(f"Training recorded its settings in {manifest} but did not finish.")
     if not state and cfg["eval_only"]:
         raise FileNotFoundError(f"Method 2 training has not completed: {manifest}")
     if cfg["method2_v2"] and not state and cfg["exp_dir"].exists() and any(
@@ -251,11 +268,29 @@ def run_method2(cfg, csv_path):
         raise FileExistsError(f"Incomplete v2 results exist in {cfg['exp_dir']}. Choose a fresh --exp_name.")
 
     init_checkpoint = None
+    cot_class_weights = answer_class_weights = None
+    class_weights = {}
     if not state:
+        if cfg["class_balance_cot_weight"] or weighted_answers:
+            train_rows = read_audit_table(audit_paths["train"], *SPLITS["train"])
+            if cfg["class_balance_cot_weight"]:
+                cot_class_weights = class_balanced_weights(train_rows, cfg["hard_cot_weight"])
+            if weighted_answers:
+                answer_class_weights = inverse_sqrt_answer_weights(train_rows)
+                print("Fixed training class weights for Train and Val:")
+                print("| Stage | cot_clean_w | cot_dirty_w | ans_w |\n|---|---:|---:|---:|")
+                for stage in STAGE_NAMES:
+                    clean, dirty = cot_class_weights[stage]
+                    answer = answer_class_weights[stage]
+                    class_weights[stage] = {"cot_clean_w": clean, "cot_dirty_w": dirty, "ans_w": answer}
+                    print(f"| {stage} | {clean:.6f} | {dirty:.6f} | {answer:.6f} |")
+                print("Training sample-weighted answer mean: 1.0000", flush=True)
         init_checkpoint = resolve_checkpoint_path(cfg["m4_ckpt"], revision=cfg["m4_revision"])
         if cfg["method2_v2"]:
             # Claim the stage before model initialization so two launchers cannot share its checkpoints.
             (cfg["exp_dir"] / STAGE_NAME).mkdir(parents=True, exist_ok=False)
+        if weighted_answers:
+            write_json(manifest, {"settings": settings, "class_weights": class_weights})
     if state and cfg["skip_post_eval"]:
         print(f"Training already complete: {manifest}")
         return
@@ -264,7 +299,7 @@ def run_method2(cfg, csv_path):
         hard_cot_weight=cfg["hard_cot_weight"],
         ans_loss_weight=cfg["ans_loss_weight"],
         early_stop_metric=cfg["early_stop_metric"],
-        v2=cfg["method2_v2"], class_balance_cot_weight=cfg["class_balance_cot_weight"],
+        v2=cfg["method2_v2"], cot_class_weights=cot_class_weights, answer_class_weights=answer_class_weights,
         loss_norm_mode=cfg["loss_norm_mode"],
         exp_name=cfg["exp_name"], exp_results_dir=cfg["exp_dir"], init_ckpt_path=init_checkpoint,
         expect_lora=False, load_lora=False, seed=cfg["seed"], llm_id=cfg["llm_id"],
@@ -273,6 +308,8 @@ def run_method2(cfg, csv_path):
     if not state:
         best = trainer.stage4_sleep_cot(batch_size=cfg["batch_size"])
         state = {"settings": settings, "best": best}
+        if weighted_answers:
+            state["class_weights"] = class_weights
         write_json(manifest, state)
     if not cfg["skip_post_eval"]:
         gc.collect()
