@@ -80,7 +80,7 @@ def main():
 
     recorded = repo_path(Path(settings["llm_id"]))
     snapshot = llama_snapshot(args.llm_id or (recorded if recorded.is_dir() else None))
-    tokenizer = load_tokenizer(str(snapshot))
+    tokenizer, _ = load_tokenizer(str(snapshot))
 
     def load_model(name, epoch):
         return load_saved_checkpoint(exp_dir, snapshot, args.device, name, epoch)
