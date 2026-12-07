@@ -178,6 +178,8 @@ class OpenTSLMSP(TimeSeriesLLM):
     def pad_and_apply_batch(
         self,
         batch: List[Dict[str, any]],
+        *,
+        signal_transform=None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """
         TL;DR:
@@ -272,6 +274,9 @@ class OpenTSLMSP(TimeSeriesLLM):
             )  # [N_ts_total, N_patches, H]
         else:
             ts_proj = torch.empty(0, 0, H, device=device, dtype=text_embeds.dtype)
+
+        if signal_transform is not None:
+            ts_proj = signal_transform(ts_proj)
 
         # 4) Re‐assemble per sample
         all_seq_embeds, all_seq_masks = [], []

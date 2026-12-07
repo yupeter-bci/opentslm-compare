@@ -11,7 +11,10 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "src")]
 
 from experiment.har_vs_m4.trainer import configure_sleep_dataset_path  # noqa: E402
-from experiment.uv_fix.run_m4_uv import DEFAULT_LLM, METHOD2_V2_EXP_NAME, METHOD2_V21_EXP_NAME  # noqa: E402
+from experiment.uv_fix.run_m4_uv import (  # noqa: E402
+    DEFAULT_LLM, METHOD1_EXP_NAME, METHOD2_V2_EXP_NAME, METHOD2_V21_EXP_NAME,
+    add_method1_arguments, method1_config,
+)
 from scripts.eval_m2_bos_probe_full import DEFAULT_BASELINE, PREDICTIONS, llama_snapshot, repo_path  # noqa: E402
 
 
@@ -43,10 +46,10 @@ def ensure_audits(audit_dir, exp_dir, sleep_csv, snapshot, log):
                 (Path(scratch) / path.name).replace(path)
 
 
-def main(*, ans_class_weight_mode="none"):
+def main(*, ans_class_weight_mode="none", use_method1=False):
     weighted_answers = ans_class_weight_mode == "inv_sqrt"
-    version = "v2.1" if weighted_answers else "v2"
-    parser = argparse.ArgumentParser(description=f"Prepare audits, train Method 2 {version}, and score its checkpoints.")
+    version = "Method 1 on Method 2 v2.1" if use_method1 else ("Method 2 v2.1" if weighted_answers else "Method 2 v2")
+    parser = argparse.ArgumentParser(description=f"Prepare audits, train {version}, and score its checkpoints.")
     parser.add_argument("--sleep_csv", default=os.environ.get("SLEEP_COT_CSV"))
     parser.add_argument("--llm_id", default=os.environ.get("LLM_ID"),
                         help="Optional local Llama snapshot directory")
@@ -54,7 +57,11 @@ def main(*, ans_class_weight_mode="none"):
     parser.add_argument("--baseline_dir", type=Path, default=os.environ.get("BASELINE_UV_DIR", DEFAULT_BASELINE))
     parser.add_argument("--gpu", default=os.environ.get("GPU_ID", "0"))
     parser.add_argument("--eval_batch_size", type=int, default=16)
+    if use_method1:
+        add_method1_arguments(parser, enabled=True)
+        parser.add_argument("--eval_only", action="store_true", help="Score the already trained Method 1 checkpoint")
     args = parser.parse_args()
+    grounding = method1_config(args) if use_method1 else None
     if args.eval_batch_size < 1:
         parser.error("--eval_batch_size must be positive")
 
@@ -65,7 +72,7 @@ def main(*, ans_class_weight_mode="none"):
             parser.error(f"Required input is missing: {path}")
     snapshot = llama_snapshot(Path(args.llm_id) if args.llm_id and args.llm_id != DEFAULT_LLM else None)
     outputs = ROOT / "outputs"
-    exp_name = METHOD2_V21_EXP_NAME if weighted_answers else METHOD2_V2_EXP_NAME
+    exp_name = METHOD1_EXP_NAME if use_method1 else (METHOD2_V21_EXP_NAME if weighted_answers else METHOD2_V2_EXP_NAME)
     exp_dir = outputs / exp_name
     if exp_dir.resolve() != exp_dir:
         parser.error(f"Expected an independent {version} directory: {exp_dir}")
@@ -81,11 +88,18 @@ def main(*, ans_class_weight_mode="none"):
                 "--baseline_dir", baseline, "--audit_dir", audit_dir, "--eval_batch_size", args.eval_batch_size]
     if weighted_answers:
         run_args += ["--ans_class_weight_mode", ans_class_weight_mode, "--exp_name", exp_name]
+    if grounding is not None:
+        run_args += ["--use_method1", "--m1_num_spectral_tokens", grounding["num_spectral_tokens"],
+                     "--m1_aux_loss_weight", grounding["aux_loss_weight"], "--m1_xattn_dim", grounding["xattn_dim"],
+                     "--m1_xattn_layers", ",".join(map(str, grounding["xattn_layers"]))]
+        for name in ("spectral_tokens", "aux_head", "deep_xattn"):
+            run_args.append(f"--m1_use_{name}" if grounding[f"use_{name}"] else f"--no-m1_use_{name}")
     if args.m4_ckpt:
         run_args += ["--m4_ckpt", args.m4_ckpt]
     with (exp_dir / "run.log").open("a", encoding="utf-8", newline="\n") as log:
         ensure_audits(audit_dir, exp_dir, sleep_csv, snapshot, log)
-        run_logged([*run_args, "--skip_post_eval"], log)
+        if not (use_method1 and args.eval_only):
+            run_logged([*run_args, "--skip_post_eval"], log)
         run_logged([*run_args, "--eval_only"], log)
 
 

@@ -1,3 +1,4 @@
 scripts/run_m2_w01_l1_3090.sh text eol=lf
 scripts/run_m2_v2_cb_w02_l025_3090.sh text eol=lf
 scripts/run_m2_v21_cb_w02_l025_asqrt_3090.sh text eol=lf
+scripts/run_m1_m2v21_3090.sh text eol=lf

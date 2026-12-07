@@ -245,9 +245,9 @@ def pack_v2_sequences(prompt_embeds, prompt_mask, target_embeds, target_ids, tar
 
 
 def compute_method2_loss(model, batch, hard_cot_weight, ans_loss_weight,
-                         *, align_prompt_boundary=False, loss_norm_mode="legacy"):
+                         *, align_prompt_boundary=False, loss_norm_mode="legacy", prompt=None):
     targets = [sample["method2_target"] for sample in batch]
-    prompt_embeds, prompt_mask = model.pad_and_apply_batch(batch)
+    prompt_embeds, prompt_mask = model.pad_and_apply_batch(batch) if prompt is None else prompt
     device = prompt_embeds.device
     token_ids = pad_sequence(
         [target.ids for target in targets], batch_first=True, padding_value=model.tokenizer.pad_token_id

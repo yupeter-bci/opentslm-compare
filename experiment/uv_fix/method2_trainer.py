@@ -5,11 +5,13 @@ import gc
 import hashlib
 import json
 import math
+from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 from pathlib import Path
 
 import torch
 from torch.nn.utils import clip_grad_norm_
+from torch.nn import functional as F
 from tqdm.auto import tqdm
 from transformers import get_linear_schedule_with_warmup
 
@@ -38,7 +40,8 @@ V2_SELECTIONS = {"clean_total_loss": "best_clean_total_loss", "total_loss": "bes
 
 class Method2SleepTrainer(ControlledSleepTrainer):
     def __init__(self, *, audit_paths, hard_cot_weight, ans_loss_weight, early_stop_metric,
-                 v2=False, cot_class_weights=None, answer_class_weights=None, loss_norm_mode="legacy", **kwargs):
+                 v2=False, cot_class_weights=None, answer_class_weights=None, loss_norm_mode="legacy",
+                 m1_config=None, m1_cache=None, **kwargs):
         self.audit_paths = audit_paths
         self.hard_cot_weight = hard_cot_weight
         self.ans_loss_weight = ans_loss_weight
@@ -48,25 +51,78 @@ class Method2SleepTrainer(ControlledSleepTrainer):
         self.answer_class_weights = answer_class_weights
         self.loss_norm_mode = loss_norm_mode
         super().__init__(**kwargs)
+        self.method1 = None
+        if m1_config is not None:
+            from experiment.uv_fix.method1_modules import Method1Grounding
 
-    def _batch_losses(self, batch):
+            self.m1_features, stats = m1_cache
+            model = self._get_model()
+            # Match the base run's RNG stream and LoRA initialization.
+            with torch.random.fork_rng(devices=[]):
+                torch.random.default_generator.manual_seed(self.seed)
+                self.method1 = Method1Grounding(model.llm.config.hidden_size, m1_config, stats).to(self.device)
+            self.method1.install(model.llm)
+            model.method1 = self.method1
+            if self.method1.auxiliary is not None and answer_class_weights is not None:
+                self.m1_answer_weights = torch.tensor([answer_class_weights[stage] for stage in STAGE_NAMES],
+                                                      device=self.device, dtype=torch.float32)
+
+    def _batch_losses(self, batch, *, prompt=None):
         return compute_method2_loss(
             self._get_model(), batch, self.hard_cot_weight, self.ans_loss_weight,
-            align_prompt_boundary=self.v2, loss_norm_mode=self.loss_norm_mode,
+            align_prompt_boundary=self.v2, loss_norm_mode=self.loss_norm_mode, prompt=prompt,
         )
+
+    def _get_optimizer(self, batch_size=None, lr_encoder=None, lr_projector=None, lr_base=None):
+        optimizer = super()._get_optimizer(batch_size, lr_encoder, lr_projector, lr_base)
+        if self.method1 is not None:
+            parameters = list(self.method1.parameters())
+            if parameters:
+                # Inherit the projector/LoRA AdamW options and learning rate.
+                group = {**optimizer.param_groups[1], "params": parameters}
+                optimizer.add_param_group(group)
+                print(f"Method 1 module LR: {group['lr']:.2e}")
+        return optimizer
+
+    @contextmanager
+    def _grounded_batch(self, batch):
+        prompt = self.method1.prepare(self._get_model(), batch)
+        # The decoder blocks run again in non-reentrant backward recomputation.
+        with self.method1.bind(prompt.memory, prompt.memory_mask):
+            yield prompt
+
+    def _auxiliary_loss(self, batch, prompt):
+        logits = self.method1.auxiliary(prompt.memory, prompt.memory_mask)
+        labels = torch.tensor([sample["m1_label"] for sample in batch], device=self.device)
+        losses = F.cross_entropy(logits, labels, weight=self.m1_answer_weights, reduction="none")
+        return losses, logits.argmax(dim=-1), labels
 
     @torch.no_grad()
     def _validate_method2(self, loader):
         self.model.eval()
+        grounded = getattr(self, "method1", None)
+        aux_enabled = grounded is not None and grounded.auxiliary is not None
+        if aux_enabled:
+            aux_sum = torch.zeros((), device=self.device)
+            confusion = torch.zeros(25, device=self.device, dtype=torch.int64)
         track_unweighted = self.answer_class_weights is not None
         sums = torch.zeros(4 + self.v2 + track_unweighted, device=self.device)
         for batch in tqdm(loader, desc="Validating Method 2"):
-            loss = self._batch_losses(batch)
+            with self._grounded_batch(batch) if grounded is not None else nullcontext() as prompt:
+                loss = self._batch_losses(batch) if prompt is None else self._batch_losses(
+                    batch, prompt=(prompt.embeddings, prompt.attention),
+                )
+                total = loss.total
+                if aux_enabled:
+                    aux, predicted, labels = self._auxiliary_loss(batch, prompt)
+                    aux_sum += aux.sum()
+                    confusion.scatter_add_(0, 5 * labels + predicted, torch.ones_like(labels))
+                    total = total + grounded.config["aux_loss_weight"] * aux
             clean = torch.tensor(
                 [not sample["method2_target"].hard for sample in batch], device=self.device
             )
             parts = [
-                loss.total.sum(), loss.cot.sum(), (loss.cot * clean).sum(), loss.weighted_answer.sum(),
+                total.sum(), loss.cot.sum(), (loss.cot * clean).sum(), loss.weighted_answer.sum(),
             ]
             if self.v2:
                 # Keep v2's clean-only CoT term and use the same answer weights as training.
@@ -89,6 +145,12 @@ class Method2SleepTrainer(ControlledSleepTrainer):
             values["val_clean_total_loss"] = extra[0] / (expected - hard)
         if track_unweighted:
             values["val_ans_loss_unweighted"] = extra[-1] / expected
+        if aux_enabled:
+            cm = confusion.reshape(5, 5)
+            tp = cm.diagonal()
+            values["val_eeg_aux_loss"] = aux_sum.item() / expected
+            values["val_eeg_aux_acc"] = tp.sum().item() / expected
+            values["val_eeg_aux_macro_f1"] = (2 * tp / (cm.sum(0) + cm.sum(1)).clamp_min(1)).mean().item()
         return values
 
     @torch.inference_mode()
@@ -104,10 +166,11 @@ class Method2SleepTrainer(ControlledSleepTrainer):
         outputs = []
         for sample in examples:
             batch = extend_time_series_to_match_patch_size_and_aggregate([sample.copy()], patch_size=PATCH_SIZE)
-            outputs.append(model.generate(
-                batch, max_new_tokens=512, generation_config=config, do_sample=False,
-                use_cache=True, pad_token_id=eos_id, eos_token_id=eos_id,
-            )[0])
+            options = dict(max_new_tokens=512, generation_config=config, do_sample=False,
+                           use_cache=True, pad_token_id=eos_id, eos_token_id=eos_id)
+            generated = (model.generate(batch, **options) if self.method1 is None
+                         else self.method1.generate(model, batch, **options))
+            outputs.append(generated[0])
         hits = sum(ANSWER_SEPARATOR in text for text in outputs)
         with_reasoning = sum(bool(text.rsplit(ANSWER_SEPARATOR, 1)[0].strip())
                              for text in outputs if ANSWER_SEPARATOR in text)
@@ -136,6 +199,12 @@ class Method2SleepTrainer(ControlledSleepTrainer):
             )
             for key, split in (("train", "train"), ("val", "validation"))
         }
+        aux_enabled = self.method1 is not None and self.method1.auxiliary is not None
+        if self.method1 is not None:
+            from experiment.uv_fix.method1_features import GroundedSleepSplit
+
+            audited = {key: GroundedSleepSplit(dataset, self.m1_features[split])
+                       for (key, dataset), split in zip(audited.items(), ("train", "validation"), strict=True)}
         # The baseline reseeds here after M4 weights are loaded and Stage 4 LoRA is enabled.
         self._load_previous_stage_model(stage_name)
         if not model.lora_enabled:
@@ -168,19 +237,29 @@ class Method2SleepTrainer(ControlledSleepTrainer):
                 fields += ("val_clean_total_loss",)
             if self.answer_class_weights is not None:
                 fields += ("val_ans_loss_unweighted",)
+            if aux_enabled:
+                fields += ("train_eeg_aux_loss", "val_eeg_aux_loss", "val_eeg_aux_acc", "val_eeg_aux_macro_f1")
             writer = csv.DictWriter(stream, fieldnames=fields)
             writer.writeheader()
             for epoch in range(1, num_epochs + 1):
                 self.model.train()
                 running_loss = 0.0
+                if aux_enabled:
+                    running_aux = torch.zeros((), device=self.device)
                 progress = tqdm(train_loader, desc=f"Epoch {epoch}/{num_epochs}")
                 for batch in progress:
                     optimizer.zero_grad()
-                    loss = self._batch_losses(batch).total.mean()
-                    value = loss.item()
-                    if not math.isfinite(value):
-                        raise FloatingPointError(f"Nonfinite Method 2 training loss in epoch {epoch}")
-                    loss.backward()
+                    with self._grounded_batch(batch) if self.method1 is not None else nullcontext() as prompt:
+                        loss = (self._batch_losses(batch) if prompt is None else
+                                self._batch_losses(batch, prompt=(prompt.embeddings, prompt.attention))).total.mean()
+                        if aux_enabled:
+                            aux, _, _ = self._auxiliary_loss(batch, prompt)
+                            running_aux += aux.detach().sum()
+                            loss = loss + self.method1.config["aux_loss_weight"] * aux.mean()
+                        value = loss.item()
+                        if not math.isfinite(value):
+                            raise FloatingPointError(f"Nonfinite Method 2 training loss in epoch {epoch}")
+                        loss.backward()
                     clip_grad_norm_(model.parameters(), GRAD_CLIP_NORM, error_if_nonfinite=True)
                     optimizer.step()
                     scheduler.step()
@@ -188,6 +267,8 @@ class Method2SleepTrainer(ControlledSleepTrainer):
                     progress.set_postfix(loss=f"{value:.4f}", lr=f"{scheduler.get_last_lr()[0]:.2e}")
 
                 val = self._validate_method2(val_loader)
+                if aux_enabled:
+                    val["train_eeg_aux_loss"] = running_aux.item() / len(audited["train"])
                 if not all(math.isfinite(value) for value in val.values()):
                     raise FloatingPointError(f"Nonfinite Method 2 validation loss in epoch {epoch}")
                 train_loss = running_loss / len(train_loader)
@@ -195,6 +276,9 @@ class Method2SleepTrainer(ControlledSleepTrainer):
                 stream.flush()
                 print(f"Epoch {epoch} train_total_loss={train_loss:.6f} "
                       + " ".join(f"{key}={value:.6f}" for key, value in val.items()))
+                if self.method1 is not None and self.method1.reanchor:
+                    gates = " ".join(f"layer_{key}={value:+.6f}" for key, value in self.method1.gates().items())
+                    print(f"Epoch {epoch} Method 1 tanh(alpha): {gates}", flush=True)
                 refreshed = False
                 for metric, name in selections.items():
                     value = val[f"val_{metric}"]
@@ -254,6 +338,9 @@ def run_method2(cfg, csv_path):
     weighted_answers = cfg["ans_class_weight_mode"] == "inv_sqrt"
     if weighted_answers:
         settings["ans_class_weight_mode"] = cfg["ans_class_weight_mode"]
+    m1_config = cfg.get("method1")
+    if m1_config is not None:
+        settings["method1"] = m1_config
     manifest = cfg["exp_dir"] / "method2_training.json"
     state = json.loads(manifest.read_text(encoding="utf-8")) if manifest.is_file() else None
     if state and state["settings"] != settings:
@@ -266,6 +353,23 @@ def run_method2(cfg, csv_path):
         path.name != "run.log" for path in cfg["exp_dir"].iterdir()
     ):
         raise FileExistsError(f"Incomplete v2 results exist in {cfg['exp_dir']}. Choose a fresh --exp_name.")
+    if state and cfg["skip_post_eval"]:
+        print(f"Training already complete: {manifest}")
+        return
+
+    m1_cache = None
+    if m1_config is not None:
+        from experiment.uv_fix.method1_features import prepare_feature_cache
+
+        cache_dir = cfg["exp_dir"].parent / "method1_cache"
+        if cache_dir.resolve() != cache_dir:
+            raise ValueError(f"Expected a local Method 1 cache: {cache_dir}")
+        m1_cache = prepare_feature_cache(csv_path, cache_dir, data_hashes["sleep_csv"])
+        config_path = cfg["exp_dir"] / "method1_config.json"
+        configuration = {"m1_config": m1_config, "feature_stats": m1_cache[1],
+                         "early_stop": "Method 2 v2.1 clean loss; auxiliary CE is tracked separately"}
+        if state and json.loads(config_path.read_text(encoding="utf-8")) != configuration:
+            raise ValueError("Method 1 feature statistics differ from the training run")
 
     init_checkpoint = None
     cot_class_weights = answer_class_weights = None
@@ -289,11 +393,10 @@ def run_method2(cfg, csv_path):
         if cfg["method2_v2"]:
             # Claim the stage before model initialization so two launchers cannot share its checkpoints.
             (cfg["exp_dir"] / STAGE_NAME).mkdir(parents=True, exist_ok=False)
+        if m1_config is not None:
+            write_json(config_path, configuration)
         if weighted_answers:
             write_json(manifest, {"settings": settings, "class_weights": class_weights})
-    if state and cfg["skip_post_eval"]:
-        print(f"Training already complete: {manifest}")
-        return
     trainer = Method2SleepTrainer(
         audit_paths=audit_paths,
         hard_cot_weight=cfg["hard_cot_weight"],
@@ -301,6 +404,7 @@ def run_method2(cfg, csv_path):
         early_stop_metric=cfg["early_stop_metric"],
         v2=cfg["method2_v2"], cot_class_weights=cot_class_weights, answer_class_weights=answer_class_weights,
         loss_norm_mode=cfg["loss_norm_mode"],
+        m1_config=m1_config, m1_cache=m1_cache,
         exp_name=cfg["exp_name"], exp_results_dir=cfg["exp_dir"], init_ckpt_path=init_checkpoint,
         expect_lora=False, load_lora=False, seed=cfg["seed"], llm_id=cfg["llm_id"],
         device=cfg["device"], gradient_checkpointing=True, sleep_stats_unit="uv",

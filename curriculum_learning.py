@@ -362,6 +362,8 @@ class CurriculumTrainer:
 
             # Add LoRA state to checkpoint
             model.save_lora_state_to_checkpoint(checkpoint)
+            if getattr(model, "method1", None) is not None:
+                checkpoint["method1_state_dict"] = model.method1.checkpoint_payload()
         else:
             # Handle DDP or single GPU case for OpenTSLMFlamingo
             model_state = model.state_dict()
@@ -494,11 +496,13 @@ class CurriculumTrainer:
             if self.model_type == "OpenTSLMSP":
                 model.encoder.load_state_dict(checkpoint["encoder_state"])
                 model.projector.load_state_dict(checkpoint["projector_state"])
+                if getattr(model, "method1", None) is not None:
+                    model.method1.restore_checkpoint(checkpoint["method1_state_dict"])
 
                 # Load LoRA state using the OpenTSLMSP method (allow missing for backward compatibility)
                 try:
                     model.load_lora_state_from_checkpoint(
-                        checkpoint, allow_missing=True
+                        checkpoint, allow_missing=getattr(model, "method1", None) is None
                     )
                 except RuntimeError as e:
                     if self.rank == 0:

@@ -40,9 +40,35 @@ BASELINE_EXP_NAME = "sleep_from_m4"
 METHOD2_EXP_NAME = "sleep_from_m4_uv_m2_w01_l1"
 METHOD2_V2_EXP_NAME = "sleep_from_m4_uv_m2_v2_cb_w02_l025"
 METHOD2_V21_EXP_NAME = "sleep_from_m4_uv_m2_v21_cb_w02_l025_asqrt"
+METHOD1_EXP_NAME = "sleep_from_m4_uv_m1_m2v21"
 DEFAULT_M4_CKPT = "OpenTSLM/llama-3.2-1b-m4-sp"
 BASELINE_M4_REVISION = "6962a6472641f82fb8ae075b1dcf55ad7cad1b91"
 DEFAULT_LLM = "meta-llama/Llama-3.2-1B"
+
+
+def add_method1_arguments(parser, *, enabled=False):
+    parser.add_argument("--use_method1", action="store_true", default=enabled)
+    for name in ("spectral_tokens", "aux_head", "deep_xattn"):
+        parser.add_argument(f"--m1_use_{name}", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--m1_num_spectral_tokens", type=int, default=4)
+    parser.add_argument("--m1_aux_loss_weight", type=float, default=0.3)
+    parser.add_argument("--m1_xattn_layers", default="4,8,12,15")
+    parser.add_argument("--m1_xattn_dim", type=int, default=256)
+
+
+def method1_config(args):
+    if not args.use_method1:
+        return None
+    layers = [int(index) for index in args.m1_xattn_layers.split(",")]
+    if (args.m1_num_spectral_tokens < 1 or args.m1_xattn_dim < 4 or args.m1_xattn_dim % 4
+            or len(layers) != len(set(layers)) or not all(0 <= index < 16 for index in layers)
+            or not math.isfinite(args.m1_aux_loss_weight) or args.m1_aux_loss_weight < 0):
+        raise ValueError("Invalid Method 1 count, nonnegative auxiliary weight or 0-indexed Llama layers")
+    return {
+        "use_spectral_tokens": args.m1_use_spectral_tokens, "num_spectral_tokens": args.m1_num_spectral_tokens,
+        "use_aux_head": args.m1_use_aux_head, "aux_loss_weight": args.m1_aux_loss_weight,
+        "use_deep_xattn": args.m1_use_deep_xattn, "xattn_layers": layers, "xattn_dim": args.m1_xattn_dim,
+    }
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -174,6 +200,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--early_stop_metric", choices=("total_loss", "ans_loss", "clean_total_loss"))
     parser.add_argument("--eval_batch_size", type=int, default=16, help="Maximum GPU batch size for the v2 evaluation")
     parser.add_argument("--audit_dir", type=Path, default=Path("outputs") / "method2_audit")
+    add_method1_arguments(parser)
     return parser
 
 
@@ -192,13 +219,16 @@ def resolve_m4_uv_config(args: argparse.Namespace) -> Dict[str, Any]:
 
     method2 = args.use_method2_loss
     weighted_answers = args.ans_class_weight_mode == "inv_sqrt"
+    grounding = method1_config(args)
+    if grounding is not None and not (method2 and weighted_answers):
+        raise ValueError("Method 1 requires --use_method2_loss --ans_class_weight_mode inv_sqrt")
     v2 = (args.method2_v2 or args.class_balance_cot_weight is not None
           or args.loss_norm_mode == "none" or args.early_stop_metric == "clean_total_loss" or weighted_answers)
     if v2 and not method2:
         raise ValueError("Method 2 v2 options require --use_method2_loss")
     default_exp = METHOD2_V2_EXP_NAME if v2 else METHOD2_EXP_NAME if method2 else EXP_NAME
     if weighted_answers:
-        default_exp = METHOD2_V21_EXP_NAME
+        default_exp = METHOD1_EXP_NAME if grounding is not None else METHOD2_V21_EXP_NAME
     exp_name = args.exp_name or default_exp
     hard_cot_weight = args.hard_cot_weight if args.hard_cot_weight is not None else (0.2 if v2 else 0.1)
     ans_loss_weight = args.ans_loss_weight if args.ans_loss_weight is not None else (0.25 if v2 else 1.0)
@@ -214,9 +244,13 @@ def resolve_m4_uv_config(args: argparse.Namespace) -> Dict[str, Any]:
 
     exp_dir = (results_root / exp_name).resolve()
     v21_dir = REPO_ROOT / "outputs" / METHOD2_V21_EXP_NAME
+    m1_dir = REPO_ROOT / "outputs" / METHOD1_EXP_NAME
+    if grounding is None and (exp_name == METHOD1_EXP_NAME or exp_dir == m1_dir.resolve()):
+        raise ValueError("The Method 1 output directory requires --use_method1")
     if weighted_answers:
-        if exp_dir != v21_dir or exp_name != METHOD2_V21_EXP_NAME:
-            raise ValueError(f"Method 2 v2.1 uses only outputs/{METHOD2_V21_EXP_NAME}")
+        expected = m1_dir if grounding is not None else v21_dir
+        if exp_dir != expected or exp_name != expected.name:
+            raise ValueError(f"This experiment uses only outputs/{expected.name}")
         if (class_balance, hard_cot_weight, ans_loss_weight, loss_norm_mode, early_stop_metric) != (
             True, 0.2, 0.25, "none", "clean_total_loss"
         ):
@@ -265,6 +299,9 @@ def resolve_m4_uv_config(args: argparse.Namespace) -> Dict[str, Any]:
         if weighted_answers:
             protected_dirs.update((REPO_ROOT / root / METHOD2_V2_EXP_NAME).resolve()
                                   for root in ("outputs", "results"))
+        if grounding is not None:
+            protected_dirs.update((REPO_ROOT / root / METHOD2_V21_EXP_NAME).resolve()
+                                  for root in ("outputs", "results"))
         if exp_name in {EXP_NAME, BASELINE_EXP_NAME} or any(
             exp_dir == path or exp_dir in path.parents or path in exp_dir.parents for path in protected_dirs
         ):
@@ -300,6 +337,7 @@ def resolve_m4_uv_config(args: argparse.Namespace) -> Dict[str, Any]:
         "loss_norm_mode": loss_norm_mode,
         "eval_batch_size": args.eval_batch_size,
         "audit_dir": audit_dir,
+        "method1": grounding,
     }
 
 
@@ -369,6 +407,8 @@ def run_dry_run(cfg: Dict[str, Any]) -> None:
             print(f"• Method 2 v2        : class_balance={cfg['class_balance_cot_weight']}, "
                   f"loss_norm_mode={cfg['loss_norm_mode']}, ans_class_weight_mode={cfg['ans_class_weight_mode']}, "
                   f"eval_batch_size={cfg['eval_batch_size']}")
+        if cfg["method1"] is not None:
+            print(f"• Method 1           : {cfg['method1']}")
     print(f"\n🎉 DRY RUN PASSED! Ready to run `{cfg['exp_name']}` on the 3090 machine.")
 
 

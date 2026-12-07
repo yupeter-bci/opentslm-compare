@@ -12,7 +12,7 @@ from time import perf_counter, sleep
 import torch
 
 from experiment.har_vs_m4.trainer import STAGE_NAME
-from experiment.uv_fix.evaluate_m4_uv import export_records_csv, load_test_signal_table
+from experiment.uv_fix.evaluate_m4_uv import CANONICAL_5_CLASSES, export_records_csv, load_test_signal_table
 from experiment.uv_fix.method2_trainer import V2_SELECTIONS, write_json
 from experiment.uv_fix.run_m4_uv import METHOD2_V2_EXP_NAME, METHOD2_V21_EXP_NAME
 from opentslm.time_series_datasets.sleep.SleepEDFCoTQADataset import SleepEDFCoTQADataset
@@ -158,10 +158,12 @@ def _generate_checkpoint(model, test, predictions, eval_batch_size):
             "prompt_encoding": "single-window", "generation_seconds": perf_counter() - started}
 
 
-def evaluate_checkpoint(load_model, test, signals, out_dir, criterion, best, eval_batch_size, existing):
+def evaluate_checkpoint(load_model, test, signals, out_dir, criterion, best, eval_batch_size, existing,
+                        *, method1=False):
     epoch = best["epoch"]
     if (existing and existing[0] == out_dir / PREDICTIONS and _has_scored_outputs(out_dir)
-            and existing[2].get("total") == TEST_SIZE and "contradictions_by_true_stage" in existing[2]):
+            and existing[2].get("total") == TEST_SIZE and "contradictions_by_true_stage" in existing[2]
+            and (not method1 or "method1" in existing[2])):
         print(f"Reusing completed evaluation at {out_dir}", flush=True)
         return existing[2]
 
@@ -175,14 +177,32 @@ def evaluate_checkpoint(load_model, test, signals, out_dir, criterion, best, eva
         source, raw, previous = existing
         shutil.copyfile(source, predictions)
         runtime = {**previous.get("runtime", {}), "predictions_reused": True}
+        if method1:
+            metadata = _read_summary(source.parents[2] / "method1_generation.json")
+            if "gates" not in metadata:
+                raise ValueError(f"Method 1 predictions are missing their checkpoint gate metadata at {source}")
+            gates = metadata["gates"]
+            runtime = {**metadata.get("runtime", {}), **runtime}
+            write_json(staged / "method1_generation.json", metadata)
         print(f"Reusing {len(raw)} existing predictions from {source}", flush=True)
     else:
         print(f"Evaluating {out_dir.name}.pt, epoch {epoch}, with native generation", flush=True)
         model = load_model(out_dir.name, epoch)
-        runtime = _generate_checkpoint(model, test, predictions, eval_batch_size)
+        if method1:
+            from experiment.uv_fix.method1_generation import generate_method1_predictions
+
+            _prepare_decoder(model)
+            gates = model.method1.gates()
+            write_json(staged / "method1_generation.json", {"gates": gates})
+            runtime = generate_method1_predictions(model, test, predictions, eval_batch_size)
+            write_json(staged / "method1_generation.json", {"gates": gates, "runtime": runtime})
+        else:
+            runtime = _generate_checkpoint(model, test, predictions, eval_batch_size)
         raw = read_predictions(predictions)
 
     summary, records = evaluate_predictions(staged, signals, raw, epoch)
+    if method1:
+        summary["method1"] = {"signal_head": _signal_scores(raw, records), "gates": gates}
     summary.update(checkpoint_criterion=criterion, checkpoint_val_loss=best["value"], target_bos=None,
                    decoding="greedy", runtime=runtime)
     export_records_csv(records, staged / "test_physics.csv")
@@ -194,6 +214,43 @@ def evaluate_checkpoint(load_model, test, signals, out_dir, criterion, best, eva
         except OSError as error:
             print(f"WARNING: Evaluation saved, but could not remove {scratch}: {error}", flush=True)
     return summary
+
+
+def _signal_scores(raw, records):
+    from sklearn.metrics import accuracy_score, f1_score
+
+    predicted = [row["signal_prediction"] for row in raw]
+    if all(stage is None for stage in predicted):
+        return None
+    if any(stage not in CANONICAL_5_CLASSES for stage in predicted):
+        raise ValueError("Missing or invalid Method 1 signal-head predictions")
+    truth = [row["gt"] for row in records]
+    return {
+        "accuracy": accuracy_score(truth, predicted),
+        "macro_f1": f1_score(truth, predicted, labels=CANONICAL_5_CLASSES, average="macro", zero_division=0),
+        "per_class_f1": dict(zip(CANONICAL_5_CLASSES, f1_score(
+            truth, predicted, labels=CANONICAL_5_CLASSES, average=None, zero_division=0,
+        ).tolist(), strict=True)),
+        "signal_cot_agreement": sum(p == row["pred"] for p, row in zip(predicted, records, strict=True)) / len(records),
+    }
+
+
+def _method1_table(stats):
+    lines = ["", "## Table 5 · Signal head, Signal-CoT agreement and deep cross-attention gates", "",
+             "| Metric | Method 1 |", "|---|---:|"]
+    signal = stats["signal_head"]
+    if signal is None:
+        lines.append("| Signal head | Disabled |")
+    else:
+        lines += [f"| Signal Accuracy | {signal['accuracy']:.2%} |",
+                  f"| Signal Macro-F1 | {signal['macro_f1']:.4f} |",
+                  f"| Signal-CoT Agreement Rate | {signal['signal_cot_agreement']:.2%} |"]
+        lines += [f"| Signal {stage} F1 | {value:.4f} |" for stage, value in signal["per_class_f1"].items()]
+    if stats["gates"]:
+        lines += [f"| Layer {key} tanh(alpha) | {value:+.6f} |" for key, value in stats["gates"].items()]
+    else:
+        lines.append("| Deep cross-attention | Disabled |")
+    return lines
 
 
 def _training_history(exp_dir):
@@ -208,12 +265,18 @@ def _training_table(history, best):
     weighted_answers = "val_ans_loss_unweighted" in history[0]
     if weighted_answers:
         fields += ("val_ans_loss_unweighted",)
+    has_aux = "train_eeg_aux_loss" in history[0]
+    if has_aux:
+        fields += ("train_eeg_aux_loss", "val_eeg_aux_loss", "val_eeg_aux_acc", "val_eeg_aux_macro_f1")
     lines = ["", "## Training curve summary", "",
              f"Trained through epoch {history[-1]['epoch']}. "
              f"Best clean-total loss {best['clean_total_loss']['value']:.6f} at epoch {best['clean_total_loss']['epoch']}. "
              f"Best total loss {best['total_loss']['value']:.6f} at epoch {best['total_loss']['epoch']}."]
     if weighted_answers:
         lines += ["", "`val_ans_loss` uses the fixed training-set class weights."]
+    if has_aux:
+        lines += ["", "Train and validation total loss include weighted signal CE. Clean-total loss uses the "
+                  "Method 2 v2.1 objective on clean windows for early stopping."]
     lines += ["", f"| Epoch | {' | '.join(fields)} |", "|" + "---:|" * (len(fields) + 1)]
     for row in history:
         lines.append(f"| {row['epoch']} | {' | '.join(f'{row[field]:.6f}' for field in fields)} |")
@@ -221,15 +284,21 @@ def _training_table(history, best):
 
 
 def evaluate_v2_run(exp_dir, baseline_dir, csv_path, best, eval_batch_size, eos_token, load_model,
-                    *, require_existing_clean=False, clean_backup=None):
-    report_path = exp_dir / "method2_v2_comparison.md"
-    summary_path = exp_dir / "method2_v2_comparison.json"
+                    *, require_existing_clean=False, clean_backup=None, method1_test_features=None):
+    method1 = method1_test_features is not None
+    report_stem = "method1_comparison" if method1 else "method2_v2_comparison"
+    report_path = exp_dir / f"{report_stem}.md"
+    summary_path = exp_dir / f"{report_stem}.json"
     if report_path.is_file() and _read_summary(summary_path).get("training_history"):
         print(report_path.read_text(encoding="utf-8"), flush=True)
         print(f"Existing v2 comparison: {report_path}", flush=True)
         return
 
     test = SleepEDFCoTQADataset("test", EOS_TOKEN=eos_token, stats_unit="uv")
+    if method1:
+        from experiment.uv_fix.method1_features import GroundedSleepSplit
+
+        test = GroundedSleepSplit(test, method1_test_features)
     evaluation_root = exp_dir / "evaluations"
     clean_name = V2_SELECTIONS["clean_total_loss"]
     existing_clean = _find_complete_predictions(
@@ -261,44 +330,63 @@ def evaluate_v2_run(exp_dir, baseline_dir, csv_path, best, eval_batch_size, eos_
         if criterion == "total_loss" and epoch == best["clean_total_loss"]["epoch"]:
             notes.append(f"Both validation criteria selected epoch {epoch}. The clean-total checkpoint was scored once.")
             continue
+        if method1 and criterion == "total_loss":
+            notes.append(f"The total-loss checkpoint at epoch {epoch} is retained as a training diagnostic.")
+            continue
         out_dir = evaluation_root / name
         existing = (existing_clean if criterion == "clean_total_loss"
                     else _find_complete_predictions(out_dir, test, criterion, epoch))
-        stats = evaluate_checkpoint(load_model, test, signal_rows, out_dir, criterion,
-                                    best[criterion], eval_batch_size, existing)
+        if method1:
+            stats = evaluate_checkpoint(load_model, test, signal_rows, out_dir, criterion,
+                                        best[criterion], eval_batch_size, existing, method1=True)
+        else:
+            stats = evaluate_checkpoint(load_model, test, signal_rows, out_dir, criterion,
+                                        best[criterion], eval_batch_size, existing)
         evaluations[name] = stats
         runtime = stats.get("runtime", {})
         if "generation_seconds" in runtime:
             notes.append(f"{name} selected epoch {epoch}. Effective batch size {runtime['batch_size']}, "
                          f"batch check {runtime['batch_check']}, original generation time {runtime['generation_seconds']:.1f}s.")
+            if method1 and "source_dtype" in runtime:
+                notes.append(f"Decoder used {runtime['dtype']} with {runtime['attention']} attention. "
+                             f"Original checkpoint decoder dtype was {runtime['source_dtype']}.")
         else:
             notes.append(f"{name} selected epoch {epoch}. Scored recovered predictions; generation timing is unavailable.")
 
     v21 = exp_dir.name == METHOD2_V21_EXP_NAME
     version = "v2.1" if v21 else "v2"
     references = {}
-    if v21:
-        reference_path = exp_dir.parent / METHOD2_V2_EXP_NAME / summary_path.name
+    if v21 or method1:
+        reference_version = "v2.1" if method1 else "v2"
+        reference_name = METHOD2_V21_EXP_NAME if method1 else METHOD2_V2_EXP_NAME
+        reference_path = exp_dir.parent / reference_name / "method2_v2_comparison.json"
         reference = _read_summary(reference_path)
         if reference:
             v2_baseline = reference.get("baseline", {})
             v2_clean = reference.get("evaluations", {}).get(clean_name, {})
             if v2_clean.get("total") == TEST_SIZE and v2_baseline.get("cm") == baseline["cm"]:
-                references[f"v2 {clean_name}"] = v2_clean
-                notes.append("The v2 reference uses its stored clean-total checkpoint scores.")
+                references[f"{reference_version} {clean_name}"] = v2_clean
+                notes.append(f"The {reference_version} reference uses its stored clean-total checkpoint scores.")
             else:
-                print(f"WARNING: Skipping v2 reference with incompatible scores at {reference_path}", flush=True)
+                print(f"WARNING: Skipping {reference_version} reference with incompatible scores at {reference_path}", flush=True)
 
     lines = [f"# Sleep-CoT Method 2 {version} vs `sleep_from_m4_uv`", "",
              f"Evaluated {TEST_SIZE} windows in the original test order. {version} uses native greedy generation with eager attention.",
              "The UV baseline column uses the original stored predictions.", *notes, ""]
     current = {f"v2.1 {name}": stats for name, stats in evaluations.items()} if v21 else evaluations
+    if method1:
+        lines[:3] = ["# Sleep-CoT Method 1 on Method 2 v2.1", "",
+                     f"Evaluated {TEST_SIZE} windows in the original test order with greedy generation."]
+        current = {"Method 1 + v2.1": evaluations[clean_name]}
     columns = {"sleep_from_m4_uv": baseline, **references, **current}
-    report = "\n".join(lines + comparison_tables(columns, include_v2_metrics=True) + _training_table(history, best)) + "\n"
+    lines += comparison_tables(columns, include_v2_metrics=True)
+    if method1:
+        lines += _method1_table(evaluations[clean_name]["method1"])
+    report = "\n".join(lines + _training_table(history, best)) + "\n"
     report_path.write_text(report, encoding="utf-8")
     report_data = {"baseline": baseline, "evaluations": evaluations, "checkpoint_selection": best,
                    "training_history": history}
-    if v21:
+    if v21 or method1:
         report_data["references"] = references
     write_json(summary_path, report_data)
     print(report, flush=True)
@@ -314,4 +402,5 @@ def evaluate_v2_checkpoints(trainer, exp_dir, baseline_dir, csv_path, best, eval
         return trainer._get_model()
 
     evaluate_v2_run(exp_dir, baseline_dir, csv_path, best, eval_batch_size,
-                    trainer._get_model().get_eos_token(), load_model)
+                    trainer._get_model().get_eos_token(), load_model,
+                    method1_test_features=trainer.m1_features["test"] if trainer.method1 is not None else None)
