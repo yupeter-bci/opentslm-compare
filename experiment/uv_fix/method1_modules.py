@@ -1,6 +1,6 @@
 """Signal-only memory, auxiliary head and gated Llama re-anchoring."""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
 
@@ -109,15 +109,25 @@ class Method1Grounding(nn.Module):
         return ground
 
     @contextmanager
+    def _activate(self, context):
+        token = self._context.set(context)
+        try:
+            yield
+        finally:
+            self._context.reset(token)
+
+    def checkpoint_contexts(self):
+        # Capture the forward batch now. CUDA autograd recomputes layers on a worker
+        # thread whose Python context does not inherit the caller's ContextVar.
+        return nullcontext(), self._activate(self._context.get())
+
+    @contextmanager
     def bind(self, memory, mask, *, cache_kv=False, projected=None):
         if cache_kv and torch.is_grad_enabled():
             raise ValueError("Method 1 EEG K/V caching requires no-grad inference")
         cache = dict(projected or {}) if cache_kv else None
-        token = self._context.set((memory, mask, cache))
-        try:
+        with self._activate((memory, mask, cache)):
             yield cache
-        finally:
-            self._context.reset(token)
 
     def prepare(self, model, batch):
         if any(len(row["time_series"]) != 1 for row in batch):

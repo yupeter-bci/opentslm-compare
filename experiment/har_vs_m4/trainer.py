@@ -558,7 +558,7 @@ class ControlledSleepTrainer(CurriculumTrainer):
             "val_loss": ckpt.get("val_loss", "?"),
         }
 
-    def _configure_sp_gradient_checkpointing(self) -> None:
+    def _configure_sp_gradient_checkpointing(self, *, context_fn=None) -> None:
         """
         Original CurriculumTrainer wires `--gradient_checkpointing` only for Flamingo.
         Enable non-reentrant activation checkpointing on OpenTSLMSP's LLM when requested
@@ -569,9 +569,10 @@ class ControlledSleepTrainer(CurriculumTrainer):
         llm = self._get_model().llm
         if hasattr(llm, "config"):
             llm.config.use_cache = False
-        llm.gradient_checkpointing_enable(
-            gradient_checkpointing_kwargs={"use_reentrant": False}
-        )
+        options = {"use_reentrant": False}
+        if context_fn is not None:
+            options["context_fn"] = context_fn
+        llm.gradient_checkpointing_enable(gradient_checkpointing_kwargs=options)
         if self.rank == 0:
             print(
                 f"🧠 [{self.exp_name}] Enabled LLM gradient checkpointing "

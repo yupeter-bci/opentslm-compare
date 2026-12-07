@@ -73,6 +73,10 @@ class Method2SleepTrainer(ControlledSleepTrainer):
             align_prompt_boundary=self.v2, loss_norm_mode=self.loss_norm_mode, prompt=prompt,
         )
 
+    def _configure_sp_gradient_checkpointing(self) -> None:
+        context_fn = self.method1.checkpoint_contexts if self.method1 is not None and self.method1.reanchor else None
+        super()._configure_sp_gradient_checkpointing(context_fn=context_fn)
+
     def _get_optimizer(self, batch_size=None, lr_encoder=None, lr_projector=None, lr_base=None):
         optimizer = super()._get_optimizer(batch_size, lr_encoder, lr_projector, lr_base)
         if self.method1 is not None:
@@ -87,7 +91,6 @@ class Method2SleepTrainer(ControlledSleepTrainer):
     @contextmanager
     def _grounded_batch(self, batch):
         prompt = self.method1.prepare(self._get_model(), batch)
-        # The decoder blocks run again in non-reentrant backward recomputation.
         with self.method1.bind(prompt.memory, prompt.memory_mask):
             yield prompt
 

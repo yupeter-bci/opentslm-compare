@@ -11,7 +11,6 @@ import numpy as np
 import torch
 from peft import LoraConfig, get_peft_model
 from torch import nn
-from torch.nn import functional as F
 from torch.nn.utils.rnn import pad_sequence
 from transformers import LlamaConfig, LlamaForCausalLM
 
@@ -26,7 +25,8 @@ from experiment.uv_fix.method1_features import (  # noqa: E402
     FEATURE_NAMES, SPLIT_SIZES, GroundedSleepSplit, physical_features, prepare_feature_cache,
 )
 from experiment.uv_fix.method1_modules import Method1Grounding  # noqa: E402
-from experiment.uv_fix.method2_loss import Method2Target, compute_method2_loss  # noqa: E402
+from experiment.uv_fix.method2_loss import Method2Target  # noqa: E402
+from experiment.uv_fix.method2_trainer import Method2SleepTrainer  # noqa: E402
 from experiment.uv_fix.run_m4_uv import build_arg_parser, resolve_m4_uv_config  # noqa: E402
 from opentslm.model.llm.OpenTSLMSP import OpenTSLMSP  # noqa: E402
 from opentslm.time_series_datasets.sleep.sleepedf_cot_loader import load_sleepedf_cot_splits  # noqa: E402
@@ -67,7 +67,8 @@ class TinySP(nn.Module):
         self.tokenizer = ToyTokenizer()
         self.encoder, self.projector = TinyEncoder(), nn.Linear(12, 32)
         decoder = LlamaForCausalLM(LlamaConfig(
-            vocab_size=64, hidden_size=32, intermediate_size=48, num_hidden_layers=4,
+            vocab_size=64, hidden_size=32, intermediate_size=48,
+            num_hidden_layers=max(4, 1 + max(stage_config["xattn_layers"], default=0)),
             num_attention_heads=4, num_key_value_heads=2, eos_token_id=62, pad_token_id=62,
             attn_implementation="eager",
         ))
@@ -138,20 +139,26 @@ def require_grad(parameters, *, active=True):
 
 
 def exercise_training(model, batch):
-    model.llm.get_base_model().gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+    trainer = Method2SleepTrainer.__new__(Method2SleepTrainer)
+    trainer.model, trainer.method1, trainer.device = model, model.method1, model.device
+    trainer.gradient_checkpointing, trainer.rank, trainer.exp_name = True, 0, "method1-sanity"
+    trainer.v2, trainer.loss_norm_mode = True, "none"
+    trainer.hard_cot_weight, trainer.ans_loss_weight = 0.2, 0.25
+    trainer.m1_answer_weights = torch.tensor(
+        [0.71188790, 2.04005201, 0.91078532, 1.61280272, 1.34445778], device=model.device,
+    )
+    trainer._configure_sp_gradient_checkpointing()
     model.train()
     optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3)
-    labels = torch.tensor([row["m1_label"] for row in batch])
-    weights = torch.tensor([0.71188790, 2.04005201, 0.91078532, 1.61280272, 1.34445778])
     for step in range(2):
         optimizer.zero_grad()
-        prompt = model.method1.prepare(model, batch)
-        with model.method1.bind(prompt.memory, prompt.memory_mask):
-            loss = compute_method2_loss(model, batch, 0.2, 0.25, align_prompt_boundary=True, loss_norm_mode="none",
-                                        prompt=(prompt.embeddings, prompt.attention)).total.mean()
-            signal = model.method1.auxiliary(prompt.memory, prompt.memory_mask)
-            objective = loss + 0.3 * F.cross_entropy(signal, labels, weight=weights, reduction="none").mean()
-            objective.backward()
+        with trainer._grounded_batch(batch) as prompt:
+            loss = trainer._batch_losses(batch, prompt=(prompt.embeddings, prompt.attention)).total.mean()
+            auxiliary, _, _ = trainer._auxiliary_loss(batch, prompt)
+            objective = loss + 0.3 * auxiliary.mean()
+        # Deliberately close the forward scope before backward. This also catches
+        # a missing checkpoint context on CPU, where recomputation can be inline.
+        objective.backward()
         assert torch.isfinite(objective)
         for component in (model.encoder, model.projector, model.method1.spectral, model.method1.auxiliary):
             require_grad(component.parameters())
@@ -163,9 +170,26 @@ def exercise_training(model, batch):
         optimizer.step()
     model.eval()
     model.llm.get_base_model().gradient_checkpointing_disable()
-    print("PASS: gradient checkpointing + LoRA. A/B, encoder/projector and all gates backpropagate at initialization; "
+    print(f"PASS ({model.device}): gradient checkpointing + LoRA. A/B, encoder/projector and all gates "
+          "backpropagate at initialization; "
           "Q/K/V/O weights backpropagate after the first gate update.")
     return optimizer
+
+
+def check_cuda_checkpointing(config):
+    if not torch.cuda.is_available() or not torch.cuda.is_bf16_supported():
+        raise SystemExit("--cuda-checkpoint-only requires CUDA with BF16 support")
+    torch.manual_seed(42)
+    model = TinySP({**config, "xattn_dim": 16}, {}).cuda()
+    model.device = "cuda"
+    for parameter in model.llm.parameters():
+        if not parameter.requires_grad:
+            parameter.data = parameter.data.to(torch.bfloat16)
+    rows = {"features": np.stack((np.linspace(-1, 1, 20), np.linspace(1, -1, 20))), "labels": [0, 2]}
+    sources, _ = example_batch(rows)
+    for i, sample in enumerate(sources):
+        sample["time_series"] = [[float((j + i) % 5) for j in range(1500)]]
+    exercise_training(model, generation._prepare_batch(sources * 2, 0, 4))
 
 
 @torch.inference_mode()
@@ -217,15 +241,18 @@ def check_checkpoint(model, config, stats, batch, optimizer):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--sleep-csv")
+    parser.add_argument("--cuda-checkpoint-only", action="store_true")
     args = parser.parse_args()
-    csv_path = configure_sleep_dataset_path(args.sleep_csv)
     torch.set_num_threads(1)
-    data, stats = check_features(csv_path)
     cli = build_arg_parser()
     base = ["--use_method2_loss", "--ans_class_weight_mode", "inv_sqrt"]
     assert resolve_m4_uv_config(cli.parse_args(base))["method1"] is None
     raw_config = resolve_m4_uv_config(cli.parse_args([*base, "--use_method1"]))["method1"]
     assert raw_config["xattn_layers"] == [4, 8, 12, 15]
+    if args.cuda_checkpoint_only:
+        check_cuda_checkpointing(raw_config)
+        return
+    data, stats = check_features(configure_sleep_dataset_path(args.sleep_csv))
     config = {**raw_config, "xattn_layers": [0, 1, 2, 3], "xattn_dim": 16}
     torch.manual_seed(42)
     model = TinySP(config, stats).eval()
