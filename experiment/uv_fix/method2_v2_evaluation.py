@@ -14,7 +14,7 @@ import torch
 from experiment.har_vs_m4.trainer import STAGE_NAME
 from experiment.uv_fix.evaluate_m4_uv import CANONICAL_5_CLASSES, export_records_csv, load_test_signal_table
 from experiment.uv_fix.method2_trainer import V2_SELECTIONS, write_json
-from experiment.uv_fix.run_m4_uv import METHOD2_V2_EXP_NAME, METHOD2_V21_EXP_NAME
+from experiment.uv_fix.run_m4_uv import METHOD1_EXP_NAME, METHOD1_V11_EXP_NAME, METHOD2_V2_EXP_NAME, METHOD2_V21_EXP_NAME
 from opentslm.time_series_datasets.sleep.SleepEDFCoTQADataset import SleepEDFCoTQADataset
 from scripts.eval_m2_bos_probe_full import (
     PREDICTIONS,
@@ -161,6 +161,17 @@ def _generate_checkpoint(model, test, predictions, eval_batch_size):
 def evaluate_checkpoint(load_model, test, signals, out_dir, criterion, best, eval_batch_size, existing,
                         *, method1=False):
     epoch = best["epoch"]
+    metadata = {}
+    if method1 and existing:
+        source, _, previous = existing
+        metadata = _read_summary(source.parents[2] / "method1_generation.json")
+        gates = metadata.get("gates", previous.get("method1", {}).get("gates", {}))
+        previous_ratios = previous.get("runtime", {}).get("residual_norm_ratio", {})
+        captured = metadata.get("runtime", {}).get("residual_norm_ratio", previous_ratios)
+        if out_dir.parent.parent.name == METHOD1_V11_EXP_NAME and gates and captured.keys() != gates.keys():
+            print("Recovered predictions lack the complete v1.1 residual statistics. Measuring them in a fresh staged evaluation.",
+                  flush=True)
+            existing = None
     if (existing and existing[0] == out_dir / PREDICTIONS and _has_scored_outputs(out_dir)
             and existing[2].get("total") == TEST_SIZE and "contradictions_by_true_stage" in existing[2]
             and (not method1 or "method1" in existing[2])):
@@ -178,7 +189,6 @@ def evaluate_checkpoint(load_model, test, signals, out_dir, criterion, best, eva
         shutil.copyfile(source, predictions)
         runtime = {**previous.get("runtime", {}), "predictions_reused": True}
         if method1:
-            metadata = _read_summary(source.parents[2] / "method1_generation.json")
             if "gates" not in metadata:
                 raise ValueError(f"Method 1 predictions are missing their checkpoint gate metadata at {source}")
             gates = metadata["gates"]
@@ -203,6 +213,8 @@ def evaluate_checkpoint(load_model, test, signals, out_dir, criterion, best, eva
     summary, records = evaluate_predictions(staged, signals, raw, epoch)
     if method1:
         summary["method1"] = {"signal_head": _signal_scores(raw, records), "gates": gates}
+        if "residual_norm_ratio" in runtime:
+            summary["method1"]["residual_norm_ratio"] = runtime["residual_norm_ratio"]
     summary.update(checkpoint_criterion=criterion, checkpoint_val_loss=best["value"], target_bos=None,
                    decoding="greedy", runtime=runtime)
     export_records_csv(records, staged / "test_physics.csv")
@@ -235,21 +247,35 @@ def _signal_scores(raw, records):
     }
 
 
-def _method1_table(stats):
-    lines = ["", "## Table 5 · Signal head, Signal-CoT agreement and deep cross-attention gates", "",
-             "| Metric | Method 1 |", "|---|---:|"]
+def _method1_metrics(stats):
+    metrics = {}
     signal = stats["signal_head"]
     if signal is None:
-        lines.append("| Signal head | Disabled |")
+        metrics["Signal head"] = "Disabled"
     else:
-        lines += [f"| Signal Accuracy | {signal['accuracy']:.2%} |",
-                  f"| Signal Macro-F1 | {signal['macro_f1']:.4f} |",
-                  f"| Signal-CoT Agreement Rate | {signal['signal_cot_agreement']:.2%} |"]
-        lines += [f"| Signal {stage} F1 | {value:.4f} |" for stage, value in signal["per_class_f1"].items()]
+        metrics.update({
+            "Signal Accuracy": f"{signal['accuracy']:.2%}",
+            "Signal Macro-F1": f"{signal['macro_f1']:.4f}",
+            "Signal-CoT Agreement Rate": f"{signal['signal_cot_agreement']:.2%}",
+            **{f"Signal {stage} F1": f"{value:.4f}" for stage, value in signal["per_class_f1"].items()},
+        })
     if stats["gates"]:
-        lines += [f"| Layer {key} tanh(alpha) | {value:+.6f} |" for key, value in stats["gates"].items()]
+        metrics.update({f"Layer {key} tanh(alpha)": f"{value:+.6f}" for key, value in stats["gates"].items()})
     else:
-        lines.append("| Deep cross-attention | Disabled |")
+        metrics["Deep cross-attention"] = "Disabled"
+    metrics.update({f"Layer {key} residual_norm_ratio": f"{value:.6e}"
+                    for key, value in stats.get("residual_norm_ratio", {}).items()})
+    return metrics
+
+
+def _method1_table(columns):
+    title = "## Table 5 · Signal head, Signal-CoT agreement and deep cross-attention"
+    lines = ["", title, "", f"| Metric | {' | '.join(columns)} |", "|---|" + "---:|" * len(columns)]
+    results = [_method1_metrics(stats) for stats in columns.values()]
+    names = dict.fromkeys(metric for run in results for metric in run)
+    lines += [f"| {metric} | {' | '.join(run.get(metric, '—') for run in results)} |" for metric in names]
+    if any("residual_norm_ratio" in stats for stats in columns.values()):
+        lines += ["", "Residual norm ratios average valid query tokens from prefill and cached decoding."]
     return lines
 
 
@@ -268,6 +294,8 @@ def _training_table(history, best):
     has_aux = "train_eeg_aux_loss" in history[0]
     if has_aux:
         fields += ("train_eeg_aux_loss", "val_eeg_aux_loss", "val_eeg_aux_acc", "val_eeg_aux_macro_f1")
+    ratio_fields = tuple(field for field in history[0] if field.startswith("val_residual_norm_ratio_"))
+    fields += ratio_fields
     lines = ["", "## Training curve summary", "",
              f"Trained through epoch {history[-1]['epoch']}. "
              f"Best clean-total loss {best['clean_total_loss']['value']:.6f} at epoch {best['clean_total_loss']['epoch']}. "
@@ -277,6 +305,8 @@ def _training_table(history, best):
     if has_aux:
         lines += ["", "Train and validation total loss include weighted signal CE. Clean-total loss uses the "
                   "Method 2 v2.1 objective on clean windows for early stopping."]
+    if ratio_fields:
+        lines += ["", "Validation residual norm ratios average the attended prompt and target tokens."]
     lines += ["", f"| Epoch | {' | '.join(fields)} |", "|" + "---:|" * (len(fields) + 1)]
     for row in history:
         lines.append(f"| {row['epoch']} | {' | '.join(f'{row[field]:.6f}' for field in fields)} |")
@@ -286,6 +316,7 @@ def _training_table(history, best):
 def evaluate_v2_run(exp_dir, baseline_dir, csv_path, best, eval_batch_size, eos_token, load_model,
                     *, require_existing_clean=False, clean_backup=None, method1_test_features=None):
     method1 = method1_test_features is not None
+    method1_v11 = method1 and exp_dir.name == METHOD1_V11_EXP_NAME
     report_stem = "method1_comparison" if method1 else "method2_v2_comparison"
     report_path = exp_dir / f"{report_stem}.md"
     summary_path = exp_dir / f"{report_stem}.json"
@@ -356,32 +387,40 @@ def evaluate_v2_run(exp_dir, baseline_dir, csv_path, best, eval_batch_size, eos_
     v21 = exp_dir.name == METHOD2_V21_EXP_NAME
     version = "v2.1" if v21 else "v2"
     references = {}
+    reference_runs = []
     if v21 or method1:
         reference_version = "v2.1" if method1 else "v2"
         reference_name = METHOD2_V21_EXP_NAME if method1 else METHOD2_V2_EXP_NAME
-        reference_path = exp_dir.parent / reference_name / "method2_v2_comparison.json"
+        reference_runs.append((f"{reference_version} {clean_name}", reference_name, "method2_v2_comparison.json"))
+    if method1_v11:
+        reference_runs.append(("Method 1 v1.0", METHOD1_EXP_NAME, "method1_comparison.json"))
+    for label, directory, filename in reference_runs:
+        reference_path = exp_dir.parent / directory / filename
         reference = _read_summary(reference_path)
         if reference:
             v2_baseline = reference.get("baseline", {})
             v2_clean = reference.get("evaluations", {}).get(clean_name, {})
             if v2_clean.get("total") == TEST_SIZE and v2_baseline.get("cm") == baseline["cm"]:
-                references[f"{reference_version} {clean_name}"] = v2_clean
-                notes.append(f"The {reference_version} reference uses its stored clean-total checkpoint scores.")
+                references[label] = v2_clean
+                notes.append(f"The {label} reference uses its stored clean-total checkpoint scores.")
             else:
-                print(f"WARNING: Skipping {reference_version} reference with incompatible scores at {reference_path}", flush=True)
+                print(f"WARNING: Skipping {label} reference with incompatible scores at {reference_path}", flush=True)
 
     lines = [f"# Sleep-CoT Method 2 {version} vs `sleep_from_m4_uv`", "",
              f"Evaluated {TEST_SIZE} windows in the original test order. {version} uses native greedy generation with eager attention.",
              "The UV baseline column uses the original stored predictions.", *notes, ""]
     current = {f"v2.1 {name}": stats for name, stats in evaluations.items()} if v21 else evaluations
     if method1:
-        lines[:3] = ["# Sleep-CoT Method 1 on Method 2 v2.1", "",
+        method_label = "Method 1 v1.1" if method1_v11 else "Method 1"
+        lines[:3] = [f"# Sleep-CoT {method_label} on Method 2 v2.1", "",
                      f"Evaluated {TEST_SIZE} windows in the original test order with greedy generation."]
-        current = {"Method 1 + v2.1": evaluations[clean_name]}
+        current = {f"{method_label} + v2.1": evaluations[clean_name]}
     columns = {"sleep_from_m4_uv": baseline, **references, **current}
     lines += comparison_tables(columns, include_v2_metrics=True)
     if method1:
-        lines += _method1_table(evaluations[clean_name]["method1"])
+        method_columns = {label: stats["method1"] for label, stats in references.items() if "method1" in stats}
+        method_columns[method_label] = evaluations[clean_name]["method1"]
+        lines += _method1_table(method_columns)
     report = "\n".join(lines + _training_table(history, best)) + "\n"
     report_path.write_text(report, encoding="utf-8")
     report_data = {"baseline": baseline, "evaluations": evaluations, "checkpoint_selection": best,

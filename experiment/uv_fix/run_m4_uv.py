@@ -41,9 +41,26 @@ METHOD2_EXP_NAME = "sleep_from_m4_uv_m2_w01_l1"
 METHOD2_V2_EXP_NAME = "sleep_from_m4_uv_m2_v2_cb_w02_l025"
 METHOD2_V21_EXP_NAME = "sleep_from_m4_uv_m2_v21_cb_w02_l025_asqrt"
 METHOD1_EXP_NAME = "sleep_from_m4_uv_m1_m2v21"
+METHOD1_V11_EXP_NAME = "sleep_from_m4_uv_m1_v11_m2v21"
 DEFAULT_M4_CKPT = "OpenTSLM/llama-3.2-1b-m4-sp"
 BASELINE_M4_REVISION = "6962a6472641f82fb8ae075b1dcf55ad7cad1b91"
 DEFAULT_LLM = "meta-llama/Llama-3.2-1B"
+
+METHOD1_V10_OPTIONS = {
+    "xattn_init_mode": "gate_zero",
+    "xattn_init_alpha": 0.0,
+    "xattn_lr": None,
+    "use_signal_evidence_tokens": False,
+    "num_evidence_tokens": 2,
+    "evidence_prob_dropout": 0.2,
+}
+METHOD1_V11_PRESET = {
+    **METHOD1_V10_OPTIONS,
+    "xattn_init_mode": "wo_zero",
+    "xattn_init_alpha": 0.25,
+    "xattn_lr": 5e-4,
+    "use_signal_evidence_tokens": True,
+}
 
 
 def add_method1_arguments(parser, *, enabled=False):
@@ -54,6 +71,13 @@ def add_method1_arguments(parser, *, enabled=False):
     parser.add_argument("--m1_aux_loss_weight", type=float, default=0.3)
     parser.add_argument("--m1_xattn_layers", default="4,8,12,15")
     parser.add_argument("--m1_xattn_dim", type=int, default=256)
+    parser.add_argument("--m1_xattn_init_mode", choices=("gate_zero", "wo_zero"))
+    parser.add_argument("--m1_xattn_init_alpha", type=float, help="Nonzero initial gate for wo_zero")
+    parser.add_argument("--m1_xattn_lr", type=float, help="Optional separate cross-attention learning rate")
+    parser.add_argument("--m1_use_signal_evidence_tokens", action=argparse.BooleanOptionalAction)
+    parser.add_argument("--m1_num_evidence_tokens", type=int)
+    parser.add_argument("--m1_evidence_prob_dropout", type=float)
+    parser.set_defaults(**{f"m1_{name}": value for name, value in METHOD1_V10_OPTIONS.items()})
 
 
 def method1_config(args):
@@ -64,11 +88,29 @@ def method1_config(args):
             or len(layers) != len(set(layers)) or not all(0 <= index < 16 for index in layers)
             or not math.isfinite(args.m1_aux_loss_weight) or args.m1_aux_loss_weight < 0):
         raise ValueError("Invalid Method 1 count, nonnegative auxiliary weight or 0-indexed Llama layers")
-    return {
+    config = {
         "use_spectral_tokens": args.m1_use_spectral_tokens, "num_spectral_tokens": args.m1_num_spectral_tokens,
         "use_aux_head": args.m1_use_aux_head, "aux_loss_weight": args.m1_aux_loss_weight,
         "use_deep_xattn": args.m1_use_deep_xattn, "xattn_layers": layers, "xattn_dim": args.m1_xattn_dim,
     }
+    options = {name: getattr(args, f"m1_{name}") for name in METHOD1_V10_OPTIONS}
+    alpha, lr = options["xattn_init_alpha"], options["xattn_lr"]
+    if not math.isfinite(alpha) or (options["xattn_init_mode"] == "wo_zero" and alpha == 0):
+        raise ValueError("wo_zero requires a finite nonzero --m1_xattn_init_alpha")
+    if lr is not None and (not math.isfinite(lr) or lr <= 0):
+        raise ValueError("--m1_xattn_lr must be a positive finite learning rate")
+    if options["num_evidence_tokens"] < 1 or not 0 <= options["evidence_prob_dropout"] <= 1:
+        raise ValueError("Specify at least one evidence token and a probability dropout in [0, 1]")
+    if options["use_signal_evidence_tokens"] and not config["use_aux_head"]:
+        raise ValueError("Signal-Evidence Tokens require --m1_use_aux_head")
+    # Keep legacy manifests and v1.0 checkpoints byte-compatible with their original settings.
+    if options != METHOD1_V10_OPTIONS or getattr(args, "exp_name", None) == METHOD1_V11_EXP_NAME:
+        config.update(options)
+    return config
+
+
+def method1_experiment(config):
+    return METHOD1_V11_EXP_NAME if "xattn_init_mode" in config else METHOD1_EXP_NAME
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -228,7 +270,7 @@ def resolve_m4_uv_config(args: argparse.Namespace) -> Dict[str, Any]:
         raise ValueError("Method 2 v2 options require --use_method2_loss")
     default_exp = METHOD2_V2_EXP_NAME if v2 else METHOD2_EXP_NAME if method2 else EXP_NAME
     if weighted_answers:
-        default_exp = METHOD1_EXP_NAME if grounding is not None else METHOD2_V21_EXP_NAME
+        default_exp = method1_experiment(grounding) if grounding is not None else METHOD2_V21_EXP_NAME
     exp_name = args.exp_name or default_exp
     hard_cot_weight = args.hard_cot_weight if args.hard_cot_weight is not None else (0.2 if v2 else 0.1)
     ans_loss_weight = args.ans_loss_weight if args.ans_loss_weight is not None else (0.25 if v2 else 1.0)
@@ -244,11 +286,11 @@ def resolve_m4_uv_config(args: argparse.Namespace) -> Dict[str, Any]:
 
     exp_dir = (results_root / exp_name).resolve()
     v21_dir = REPO_ROOT / "outputs" / METHOD2_V21_EXP_NAME
-    m1_dir = REPO_ROOT / "outputs" / METHOD1_EXP_NAME
-    if grounding is None and (exp_name == METHOD1_EXP_NAME or exp_dir == m1_dir.resolve()):
+    m1_dirs = [REPO_ROOT / "outputs" / name for name in (METHOD1_EXP_NAME, METHOD1_V11_EXP_NAME)]
+    if grounding is None and any(exp_name == path.name or exp_dir == path.resolve() for path in m1_dirs):
         raise ValueError("The Method 1 output directory requires --use_method1")
     if weighted_answers:
-        expected = m1_dir if grounding is not None else v21_dir
+        expected = REPO_ROOT / "outputs" / default_exp if grounding is not None else v21_dir
         if exp_dir != expected or exp_name != expected.name:
             raise ValueError(f"This experiment uses only outputs/{expected.name}")
         if (class_balance, hard_cot_weight, ans_loss_weight, loss_norm_mode, early_stop_metric) != (
@@ -302,6 +344,7 @@ def resolve_m4_uv_config(args: argparse.Namespace) -> Dict[str, Any]:
         if grounding is not None:
             protected_dirs.update((REPO_ROOT / root / METHOD2_V21_EXP_NAME).resolve()
                                   for root in ("outputs", "results"))
+            protected_dirs.update(path.resolve() for path in m1_dirs if path.name != exp_name)
         if exp_name in {EXP_NAME, BASELINE_EXP_NAME} or any(
             exp_dir == path or exp_dir in path.parents or path in exp_dir.parents for path in protected_dirs
         ):

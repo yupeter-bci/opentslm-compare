@@ -1,7 +1,7 @@
 """Greedy decoding with single-window prefill and independently aligned batched caches."""
 
 import json
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from itertools import chain
 from time import perf_counter
 
@@ -73,7 +73,7 @@ def greedy_from_prefill(model, prompts, max_new_tokens=MAX_NEW_TOKENS):
     memory_mask = torch.cat([row.memory_mask for row in prompts])
     projected = {key: tuple(torch.cat(tensors) for tensors in zip(*(cache[key] for cache in projections), strict=True))
                  for key in method.reanchor}
-    with method.bind(memory, memory_mask, cache_kv=True, projected=projected):
+    with method.bind(memory, memory_mask, cache_kv=True, projected=projected, finished_rows=finished):
         for step in range(max_new_tokens - 1):
             slot = width + step
             result = model.llm(
@@ -143,17 +143,23 @@ def decode_batch(model, test, start, stop, native_options, *, single=False):
         tokens = greedy_from_prefill(model, prompts, MAX_NEW_TOKENS)
     labels = [None] * len(batch)
     if model.method1.auxiliary is not None:
-        labels = [CANONICAL_5_CLASSES[model.method1.auxiliary(row.memory, row.memory_mask).argmax(-1).item()]
+        labels = [CANONICAL_5_CLASSES[model.method1.signal_logits(row).argmax(-1).item()]
                   for row in prompts]
     return list(zip(model.tokenizer.batch_decode(tokens, skip_special_tokens=True), labels, strict=True))
 
 
-def check_batching(model, test, count, requested, options, *, allow_reduction=True):
+def check_batching(model, test, count, requested, options, *, allow_reduction=True, residuals=None):
     size = min(count, requested)
     if size == 1:
         return 1, [], "single-window"
     decoder = model.llm.get_base_model()
-    reference = [decode_batch(model, test, i, i + 1, options, single=True)[0] for i in range(2)]
+    def probe(start, stop, *, single=False):
+        with model.method1.measure_residuals() if residuals is not None else nullcontext() as measured:
+            outputs = decode_batch(model, test, start, stop, options, single=single)
+        return outputs, measured
+
+    singles = [probe(i, i + 1, single=True) for i in range(2)]
+    reference = [outputs[0] for outputs, _ in singles]
     texts = [text for text, _ in reference]
     for backend in ("eager", "sdpa"):
         if backend == "sdpa" and not hasattr(decoder, "set_attn_implementation"):
@@ -162,13 +168,15 @@ def check_batching(model, test, count, requested, options, *, allow_reduction=Tr
             if backend == "sdpa":
                 decoder.set_attn_implementation(backend)
             print(f"Method 1 batch check: unpadded prefill, batch={size}, {backend}; reference=single eager", flush=True)
-            candidate = decode_batch(model, test, 0, size, options)
+            candidate, measured = probe(0, size)
         except (ArithmeticError, RuntimeError, ValueError) as error:
             print(f"Method 1 {backend} batch check unavailable: {error}", flush=True)
             if model.llm.get_input_embeddings().weight.is_cuda:
                 torch.cuda.empty_cache()
             continue
         if first_two_match(texts, [text for text, _ in candidate], f"{backend} batch={size}"):
+            if residuals is not None:
+                residuals.merge(measured)
             print(f"Method 1 batch check passed at batch={size} ({backend}).", flush=True)
             return size, candidate, f"passed-{backend}"
     if decoder.config._attn_implementation != "eager":
@@ -178,14 +186,19 @@ def check_batching(model, test, count, requested, options, *, allow_reduction=Tr
     for reduced in (candidate for candidate in (8, 4, 2) if candidate < size):
         print(f"Method 1 batch check: retrying eager with batch={reduced}", flush=True)
         try:
-            candidate = decode_batch(model, test, 0, reduced, options)
+            candidate, measured = probe(0, reduced)
         except torch.cuda.OutOfMemoryError:
             torch.cuda.empty_cache()
             continue
         if first_two_match(texts, [text for text, _ in candidate], f"eager batch={reduced}"):
+            if residuals is not None:
+                residuals.merge(measured)
             print(f"Method 1 batch check passed at batch={reduced} (eager).", flush=True)
             return reduced, candidate, "passed-eager-reduced"
     print("Method 1 batch check failed at all tried sizes; using native single-window decode.", flush=True)
+    if residuals is not None:
+        for _, measured in singles:
+            residuals.merge(measured)
     return 1, reference, "fallback-single"
 
 
@@ -217,6 +230,23 @@ def _runtime(model, effective, status, source_dtype, started):
     }
 
 
+def _generate_at_precision(model, test, path, batch_size, options, source_dtype, started, *, allow_reduction):
+    method = model.method1
+    with method.measure_residuals() if method.reports_residuals else nullcontext() as residuals:
+        checked = check_batching(
+            model, test, len(test), batch_size, options, allow_reduction=allow_reduction, residuals=residuals,
+        )
+        if checked is None:
+            return None
+        effective, first, status = checked
+        _write_predictions(model, test, path, options, effective, first)
+        runtime = _runtime(model, effective, status, source_dtype, started)
+        if residuals is not None:
+            runtime["residual_norm_ratio"] = residuals.means()
+            print(f"Method 1 test residual_norm_ratio: {runtime['residual_norm_ratio']}", flush=True)
+        return runtime
+
+
 @torch.inference_mode()
 def generate_method1_predictions(model, test, path, batch_size):
     started = perf_counter()
@@ -234,17 +264,15 @@ def generate_method1_predictions(model, test, path, batch_size):
                 with _decoder_precision(model.llm, dtype):
                     print(f"Method 1 parity probe: {dtype}, single-window prefill, exact text comparison "
                           "against eager single-window decode at the same precision.", flush=True)
-                    checked = check_batching(model, test, len(test), batch_size, options, allow_reduction=False)
-                    if checked is not None:
-                        effective, first, status = checked
-                        _write_predictions(model, test, path, options, effective, first)
-                        return _runtime(model, effective, status, original, started)
+                    runtime = _generate_at_precision(
+                        model, test, path, batch_size, options, original, started, allow_reduction=False,
+                    )
+                    if runtime is not None:
+                        return runtime
             except torch.cuda.OutOfMemoryError:
                 if path.exists():
                     raise
                 torch.cuda.empty_cache()
                 print(f"Method 1 could not fit the {dtype} parity probe; continuing the checks.", flush=True)
         with _decoder_precision(model.llm, original):
-            effective, first, status = check_batching(model, test, len(test), batch_size, options)
-            _write_predictions(model, test, path, options, effective, first)
-            return _runtime(model, effective, status, original, started)
+            return _generate_at_precision(model, test, path, batch_size, options, original, started, allow_reduction=True)

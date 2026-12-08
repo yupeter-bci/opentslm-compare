@@ -81,9 +81,17 @@ class Method2SleepTrainer(ControlledSleepTrainer):
         optimizer = super()._get_optimizer(batch_size, lr_encoder, lr_projector, lr_base)
         if self.method1 is not None:
             parameters = list(self.method1.parameters())
+            projector_options = optimizer.param_groups[1]
+            if self.method1.reports_residuals:
+                cross_attention = list(self.method1.reanchor.parameters())
+                cross_parameter_ids = {id(parameter) for parameter in cross_attention}
+                parameters = [parameter for parameter in parameters if id(parameter) not in cross_parameter_ids]
+                lr = self.method1.config.get("xattn_lr") or projector_options["lr"]
+                optimizer.add_param_group({**projector_options, "params": cross_attention, "lr": lr, "weight_decay": 0.0})
+                print(f"Method 1 cross-attention LR: {lr:.2e}, weight decay: 0.0")
             if parameters:
                 # Inherit the projector/LoRA AdamW options and learning rate.
-                group = {**optimizer.param_groups[1], "params": parameters}
+                group = {**projector_options, "params": parameters}
                 optimizer.add_param_group(group)
                 print(f"Method 1 module LR: {group['lr']:.2e}")
         return optimizer
@@ -95,7 +103,7 @@ class Method2SleepTrainer(ControlledSleepTrainer):
             yield prompt
 
     def _auxiliary_loss(self, batch, prompt):
-        logits = self.method1.auxiliary(prompt.memory, prompt.memory_mask)
+        logits = self.method1.signal_logits(prompt)
         labels = torch.tensor([sample["m1_label"] for sample in batch], device=self.device)
         losses = F.cross_entropy(logits, labels, weight=self.m1_answer_weights, reduction="none")
         return losses, logits.argmax(dim=-1), labels
@@ -242,6 +250,9 @@ class Method2SleepTrainer(ControlledSleepTrainer):
                 fields += ("val_ans_loss_unweighted",)
             if aux_enabled:
                 fields += ("train_eeg_aux_loss", "val_eeg_aux_loss", "val_eeg_aux_acc", "val_eeg_aux_macro_f1")
+            track_residuals = self.method1 is not None and self.method1.reports_residuals
+            if track_residuals:
+                fields += tuple(f"val_residual_norm_ratio_{key}" for key in self.method1.reanchor)
             writer = csv.DictWriter(stream, fieldnames=fields)
             writer.writeheader()
             for epoch in range(1, num_epochs + 1):
@@ -269,7 +280,10 @@ class Method2SleepTrainer(ControlledSleepTrainer):
                     running_loss += value
                     progress.set_postfix(loss=f"{value:.4f}", lr=f"{scheduler.get_last_lr()[0]:.2e}")
 
-                val = self._validate_method2(val_loader)
+                with self.method1.measure_residuals() if track_residuals else nullcontext() as residuals:
+                    val = self._validate_method2(val_loader)
+                if residuals is not None:
+                    val.update({f"val_residual_norm_ratio_{key}": value for key, value in residuals.means().items()})
                 if aux_enabled:
                     val["train_eeg_aux_loss"] = running_aux.item() / len(audited["train"])
                 if not all(math.isfinite(value) for value in val.values()):
