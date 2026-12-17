@@ -26,6 +26,13 @@ CANON = dict(zip(CANDIDATES, (*STAGES[:4], "N3", "REM")), W="Wake", N4="N3")
 SURFACE = dict(zip(("W", "N1", "N2", "N3", "N4", "REM"), CANDIDATES))
 BASE = "meta-llama/Llama-3.2-1B"
 OFFICIAL = "OpenTSLM/llama-3.2-1b-sleep-sp"
+HAR_SP = "OpenTSLM/llama-3.2-1b-har-sp"
+M4_SP = "OpenTSLM/llama-3.2-1b-m4-sp"
+LEGACY_PROTOCOL = dict(epochs=4, lr_enc=2e-5, lr_proj=2e-5, lr_lora=5e-5, warmup_frac=.05,
+                       patience=0, scheduler="cosine", early_stop_gate=True, sleep_stats_unit="v")
+STAGE4_PROTOCOL = dict(epochs=60, lr_enc=2e-4, lr_proj=1e-4, lr_lora=1e-4, warmup_frac=.03,
+                       patience=5, scheduler="linear", early_stop_gate=False)
+VAL_LOSS_MIN_DELTA = 1e-4  # The threshold in curriculum_learning.py.
 DEFAULT_SUITES = Path(__file__).with_name("configs") / "sleep_cpdg_eval_suites.json"
 BOS, EOS = 128000, 128001
 IGNORE = -100
@@ -59,7 +66,8 @@ def write_json(path, value):
 
 
 def discover_csv(explicit):
-    candidates = (Path("data/sleep/sleep_cot.csv"), Path("../OpenTSLM/data/sleep/sleep_cot.csv"),
+    candidates = (Path("data/sleep/sleep_cot.csv"), Path("src/data/sleep/sleep_cot.csv"),
+                  Path("../OpenTSLM/data/sleep/sleep_cot.csv"), Path("../OpenTSLM/src/data/sleep/sleep_cot.csv"),
                   Path("sleep_cot.csv"), Path("E:/paper_reproduce/eeg_llm/opentslm-codex/OpenTSLM/data/sleep/sleep_cot.csv"))
     for path in (Path(explicit),) if explicit else candidates:
         if path.is_file():
@@ -109,7 +117,7 @@ class Data:
     bodies: list
 
 
-def load_data(path, smoke=False):
+def load_data(path, smoke=False, sleep_stats_unit="v"):
     import numpy as np
     import pandas as pd
     from sklearn.model_selection import train_test_split
@@ -133,7 +141,7 @@ def load_data(path, smoke=False):
         train, val, test = (part.index.tolist() for part in (train, val, test))
         assert (len(train), len(val), len(test)) == (7434, 930, 930)
     qa = object.__new__(SleepEDFCoTQADataset)
-    qa.set_stats_unit("v")
+    qa.set_stats_unit(sleep_stats_unit)
     qa.EOS_TOKEN = "<|end_of_text|>"
     waves = np.empty((len(frame), 1500), dtype=np.float32)
     samples = {}
@@ -443,17 +451,33 @@ def load_model(base, checkpoint, device, tokenizer):
     model = OpenTSLMSP(llm_id=str(base), device=str(device))
     assert model.tokenizer.get_vocab() == tokenizer.get_vocab()
     state = torch.load(checkpoint, map_location="cpu", weights_only=False)
-    config = state["lora_config"]["default"]
-    assert state["lora_enabled"] and (config.r, config.lora_alpha) == (16, 32)
-    assert set(config.target_modules) == TARGET_MODULES
-    assert config.bias == "none" and not config.use_dora and not config.use_rslora
-    model.enable_lora(config.r, config.lora_alpha, config.lora_dropout, sorted(config.target_modules))
+    has_lora = state.get("lora_enabled", False)
+    saved_lora = state.get("lora_state", {})
+    dropout = 0.
+    if has_lora:
+        config = state["lora_config"]["default"]
+        if ((config.r, config.lora_alpha) != (16, 32) or set(config.target_modules) != TARGET_MODULES
+                or config.bias != "none" or config.use_dora or config.use_rslora):
+            raise ValueError(f"Unsupported LoRA configuration in {checkpoint}")
+        dropout = config.lora_dropout
+    elif saved_lora:
+        raise ValueError(f"Checkpoint {checkpoint} contains LoRA tensors with LoRA disabled")
     model.encoder.load_state_dict(state["encoder_state"], strict=True)
     model.projector.load_state_dict(state["projector_state"], strict=True)
+    model.enable_lora(16, 32, dropout, sorted(TARGET_MODULES))
     params = lora_parameters(model)
-    assert len(params) == len(state["lora_state"]) == 224 and params.keys() == state["lora_state"].keys()
-    assert model.load_lora_state_from_checkpoint(state) == 224
-    assert all(torch.equal(p.detach().cpu(), state["lora_state"][k].to(p.dtype)) for k, p in params.items())
+    if len(params) != 224:
+        raise RuntimeError(f"Expected 224 LoRA tensors in the model, found {len(params)}")
+    if has_lora:
+        if (params.keys() != saved_lora.keys()
+                or any(p.shape != saved_lora[k].shape for k, p in params.items())):
+            raise ValueError(f"Checkpoint {checkpoint} does not match the model's LoRA tensor names and shapes")
+        loaded = model.load_lora_state_from_checkpoint(state)
+        if loaded != len(params) or any(not torch.equal(p.detach().cpu(), saved_lora[k].to(p.dtype))
+                                       for k, p in params.items()):
+            raise RuntimeError(f"Failed to restore every LoRA tensor from {checkpoint}")
+    else:
+        print(f"Initialized {len(params)} fresh LoRA tensors (r=16, alpha=32)", flush=True)
     for name, param in model.llm.named_parameters():
         param.requires_grad_(name in params)
     net = model.llm.get_base_model()
@@ -595,12 +619,12 @@ def train_step(model, plan, group, neighbors, rng, micro, optimizer, scheduler=N
                 loss=sum(w * v for (w, _), v in zip(branches, totals)), gradient_norm=grad.item())
 
 
-def adamw(model, lora_lr):
+def adamw(model, args):
     import torch
 
-    groups = [dict(params=list(model.encoder.parameters()), lr=2e-5),
-              dict(params=list(model.projector.parameters()), lr=2e-5),
-              dict(params=list(lora_parameters(model).values()), lr=lora_lr)]
+    groups = [dict(params=list(model.encoder.parameters()), lr=args.lr_enc),
+              dict(params=list(model.projector.parameters()), lr=args.lr_proj),
+              dict(params=list(lora_parameters(model).values()), lr=args.lr_lora)]
     # Probe kernel support with a disposable scalar, so a failed first real step cannot mutate weights.
     fused = False
     if str(model.device).startswith("cuda"):
@@ -883,6 +907,20 @@ def validation_gate(model, plan, suites, width):
         swaps[mode] = swap_metrics(rows)
     anchor = sent0_result(model, plan, indices, clean)
     return dict(clean=decoded_metrics(clean), sent0=anchor["metrics"], swaps=swaps, elapsed_seconds=time.perf_counter() - start)
+
+
+def validation_clean_loss(model, data):
+    import torch
+
+    assert len(data.val) == 930
+    model.eval()
+    with torch.inference_mode():
+        # The official validation loader uses batch size one and averages the window losses.
+        # SleepEDF windows are already tensors padded to the patch size (1500 samples).
+        loss = math.fsum(model.compute_loss([data.samples[i]]).item() for i in data.val) / len(data.val)
+    if not math.isfinite(loss):
+        raise FloatingPointError(f"Non-finite clean validation loss: {loss}")
+    return loss
 
 
 def gate_decision(current, baseline, epoch):
@@ -1227,51 +1265,86 @@ def report(result, refs, gates, hashes, path):
     lines.extend(["## 诊断与校验", ""])
     for epoch, gate in gates.items():
         lines.append(f"- 第 {epoch} 轮 {gate['color']}，干净 Macro-F1 变化 {gate['clean_macro_f1_delta']:+.2%}。")
+    lines.append(f"- EEG 提示统计量单位为 `{result['sleep_stats_unit']}`。")
+    selection = result["checkpoint_selection"]
+    if selection["best_val_loss_epoch"] is not None:
+        lines.extend([
+            "- `best_val_loss.pt` 按 930 个验证窗口的平均 `val_clean_loss` 选取，改善须超过 0.0001。",
+            "- `best.pt` 取已评估轮次中最高的干净验证 Macro-F1，同分时取 `val_clean_loss` 较低者。",
+            f"- 此次评估使用第 {result['checkpoint_epoch']} 轮的权重。训练记录中的最佳 Macro-F1 来自第 "
+            f"{selection['best_epoch']} 轮，最佳验证损失 {selection['best_val_loss']:.6f} 来自第 "
+            f"{selection['best_val_loss_epoch']} 轮。",
+        ])
     lines.extend(["", f"原始 CSV SHA-256 为 {hashes['sleep_csv']}。结果文件的校验值记录于 sha256.json。", ""])
     path.write_text("\n".join(lines), encoding="utf8")
 
 
-def train(model, plan, suites, args, output, provenance, resumed):
+def checkpoint_selection(state):
+    best_loss_epoch = state.get("best_val_loss_epoch")
+    return dict(best_epoch=state["best_epoch"], best_val_loss_epoch=best_loss_epoch,
+                best_val_loss=state.get("best_val_loss"),
+                best_pt_rule=("Highest clean validation Macro-F1 among evaluated epochs; ties use lower "
+                              "val_clean_loss, then earlier epoch." if best_loss_epoch else
+                              "Highest clean validation Macro-F1; ties use earlier epoch."),
+                best_val_loss_pt_rule=("Mean clean loss across all 930 validation windows; minimum improvement "
+                                       f"must exceed {VAL_LOSS_MIN_DELTA}." if best_loss_epoch else None))
+
+
+def copy_checkpoint(source, target):
     import shutil
+
+    if source.resolve() != target.resolve():
+        temp = target.with_suffix(".pt.tmp")
+        shutil.copyfile(source, temp)
+        temp.replace(target)
+
+
+def train(model, plan, suites, args, output, provenance, resumed):
     import torch
-    from transformers import get_cosine_schedule_with_warmup
+    from transformers import get_cosine_schedule_with_warmup, get_linear_schedule_with_warmup
 
     directory = output / "checkpoints"
     directory.mkdir(exist_ok=True)
-    optimizer = adamw(model, args.lr_lora)
+    optimizer = adamw(model, args)
     per_step = args.micro_batch * 4
     total = math.ceil(len(plan.data.train) / per_step) * args.epochs
-    scheduler = get_cosine_schedule_with_warmup(optimizer, math.ceil(total * .05), total)
-    best_score, best_epoch, start_epoch, history, gates = -math.inf, 0, 1, [], {}
+    schedule = get_linear_schedule_with_warmup if args.scheduler == "linear" else get_cosine_schedule_with_warmup
+    warmup_steps = math.ceil(total * args.warmup_frac)
+    scheduler = schedule(optimizer, warmup_steps, total)
+    print(f"{args.scheduler} LR schedule: {warmup_steps} warmup steps / {total} total steps", flush=True)
+    track_val_loss = args.patience > 0 or args.stage4_from_har or args.stage4_from_m4_uv
+    best_score, best_epoch, history, gates = -math.inf, 0, [], {}
+    best_val_loss, best_val_loss_epoch, epochs_no_improve = None, None, 0
+    baseline = resumed["baseline"] if resumed else None
+    start_epoch = resumed["epoch"] + 1 if resumed else 1
+    if baseline is None and start_epoch <= 2 and (args.early_stop_gate or not track_val_loss):
+        print("Measuring the official baseline on the fixed validation cohorts.", flush=True)
+        baseline = validation_gate(model, plan, suites, args.eval_batch)
+        write_json(output / "official_validation_gate.json", baseline)
     if resumed:
         restore_weights(model, resumed["weights"])
         optimizer.load_state_dict(resumed["optimizer"])
         scheduler.load_state_dict(resumed["scheduler"])
         torch.set_rng_state(resumed["cpu_rng"])
         torch.cuda.set_rng_state(resumed["cuda_rng"], model.device)
-        start_epoch = resumed["epoch"] + 1
         best_score, best_epoch = resumed["best_score"], resumed["best_epoch"]
         history, gates = resumed["history"], resumed["gates"]
-        baseline = resumed["baseline"]
+        best_val_loss = resumed.get("best_val_loss")
+        best_val_loss_epoch = resumed.get("best_val_loss_epoch")
+        epochs_no_improve = resumed.get("epochs_no_improve", 0)
         if resumed.get("gate_stopped") and args.early_stop_gate:
             print("This checkpoint stopped at the epoch 2 gate. Use --no-early-stop to continue.", flush=True)
-            return None, gates
-        if best_epoch:
-            source = Path(args.resume).resolve().with_name(f"epoch_{best_epoch}.pt")
-            if best_epoch == resumed["epoch"]:
-                source = Path(args.resume).resolve()
+            return None, gates, None
+        for name, selected_epoch in (("best.pt", best_epoch), ("best_val_loss.pt", best_val_loss_epoch)):
+            if not selected_epoch:
+                continue
+            source = args.resume if selected_epoch == resumed["epoch"] else args.resume.with_name(f"epoch_{selected_epoch}.pt")
             if not source.is_file():
-                raise SystemExit(f"Resume needs the saved best epoch alongside the resume checkpoint: {source}")
-            target = directory / "best.pt"
-            if source != target:
-                temp = directory / "best.pt.tmp"
-                shutil.copyfile(source, temp)
-                temp.replace(target)
-    else:
-        print("Measuring the official baseline on the fixed validation cohorts.", flush=True)
-        baseline = validation_gate(model, plan, suites, args.eval_batch)
-        write_json(output / "official_validation_gate.json", baseline)
-    neighbors = hard_neighbors(plan.data) if start_epoch <= args.epochs else {}
+                raise SystemExit(f"Resume needs the saved epoch for {name} alongside the resume checkpoint: {source}")
+            copy_checkpoint(source, directory / name)
+        if resumed.get("loss_stopped") or start_epoch > args.epochs:
+            return directory / "best.pt", gates, checkpoint_selection(resumed)
+    neighbors = hard_neighbors(plan.data)
     for epoch in range(start_epoch, args.epochs + 1):
         rng = random.Random(args.seed + epoch)
         order = plan.data.train.copy()
@@ -1285,41 +1358,69 @@ def train(model, plan, suites, args, output, provenance, resumed):
             if step == 1 or step % 50 == 0:
                 print(f"Epoch {epoch} step {step} loss={log['loss']:.5f} grad={log['gradient_norm']:.4f}", flush=True)
         elapsed = time.perf_counter() - start
-        stopped = False
-        if epoch <= 2:
-            current = validation_gate(model, plan, suites, args.eval_batch)
-            decision = gate_decision(current, baseline, epoch)
-            gates[str(epoch)] = decision
-            score = current["clean"]["macro_f1"]
-            stopped = epoch == 2 and decision["color"] == "RED" and args.early_stop_gate
-        else:
+        val_loss, diagnostics, score = None, None, None
+        loss_improved, loss_stopped, gate_stopped = False, False, False
+        if track_val_loss:
+            val_loss = validation_clean_loss(model, plan.data)
+            loss_improved = best_val_loss is None or val_loss + VAL_LOSS_MIN_DELTA < best_val_loss
+            if loss_improved:
+                best_val_loss, best_val_loss_epoch, epochs_no_improve = val_loss, epoch, 0
+            else:
+                epochs_no_improve += 1
+            loss_stopped = args.patience > 0 and epochs_no_improve >= args.patience
+            print(f"Epoch {epoch} val_clean_loss={val_loss:.6f} (930 windows) | best={best_val_loss:.6f} "
+                  f"(epoch {best_val_loss_epoch}) | epochs without improvement={epochs_no_improve}", flush=True)
+        if epoch <= 2 or (track_val_loss and (epoch % 3 == 0 or epoch == args.epochs or loss_stopped)):
+            diagnostics = validation_gate(model, plan, suites, args.eval_batch)
+            score = diagnostics["clean"]["macro_f1"]
+            if epoch <= 2 and baseline is not None:
+                decision = gate_decision(diagnostics, baseline, epoch)
+                gates[str(epoch)] = decision
+                gate_stopped = epoch == 2 and decision["color"] == "RED" and args.early_stop_gate
+            else:
+                swaps = ", ".join(f"{key}={stats['pairwise_both_correct']['rate']:.2%}"
+                                  for key, stats in diagnostics["swaps"].items())
+                print(f"Epoch {epoch} validation | Clean Macro-F1={score:.2%} | "
+                      f"Sent 0 Macro-F1={diagnostics['sent0']['macro_f1']:.2%} | "
+                      f"Unseen Swap-EEG pair accuracy: {swaps}", flush=True)
+        elif not track_val_loss:
             indices = stratified_val(plan.data)
             clean, _ = generation(model, plan, [Job(i) for i in indices], args.eval_batch)
             score = decoded_metrics(clean)["macro_f1"]
-        history.append(dict(epoch=epoch, validation_clean_macro_f1=score, train_seconds=elapsed,
+        improved = score is not None and (score > best_score or (
+            score == best_score and track_val_loss and val_loss < history[best_epoch - 1]["val_clean_loss"]))
+        if improved:
+            best_score, best_epoch = score, epoch
+        history.append(dict(epoch=epoch, validation_clean_macro_f1=score, val_clean_loss=val_loss,
+                            validation_diagnostics=diagnostics, train_seconds=elapsed,
                             peak_allocated_gib=torch.cuda.max_memory_allocated(model.device) / 2**30,
                             mean_loss={k: sum(row[k] for row in step_logs) / len(step_logs) for k in step_logs[0]},
                             steps=len(step_logs)))
-        improved = score > best_score
-        if improved:
-            best_score, best_epoch = score, epoch
         state = dict(schema=1, epoch=epoch, provenance=provenance, weights=weight_state(model),
                      optimizer=optimizer.state_dict(), scheduler=scheduler.state_dict(), cpu_rng=torch.get_rng_state(),
                      cuda_rng=torch.cuda.get_rng_state(model.device), baseline=baseline, gates=gates,
-                     gate_stopped=stopped, history=history, best_score=best_score, best_epoch=best_epoch)
+                     gate_stopped=gate_stopped, loss_stopped=loss_stopped, history=history,
+                     best_score=best_score, best_epoch=best_epoch, best_val_loss=best_val_loss,
+                     best_val_loss_epoch=best_val_loss_epoch, epochs_no_improve=epochs_no_improve)
         path = directory / f"epoch_{epoch}.pt"
         save_checkpoint(path, state)
         if improved:
-            temp = directory / "best.pt.tmp"
-            shutil.copyfile(path, temp)
-            temp.replace(directory / "best.pt")
-        write_json(output / "training_history.json", dict(history=history, gates=gates, best_epoch=best_epoch))
+            copy_checkpoint(path, directory / "best.pt")
+        if loss_improved:
+            copy_checkpoint(path, directory / "best_val_loss.pt")
+        selection = checkpoint_selection(state)
+        write_json(output / "training_history.json", dict(history=history, gates=gates, provenance=provenance,
+                   warmup_steps=warmup_steps, total_steps=total, loss_stopped=loss_stopped,
+                   epochs_no_improve=epochs_no_improve, **selection))
         del state
-        if stopped:
+        if gate_stopped:
             write_json(output / "early_stop_diagnostic.json", dict(checkpoint=str(path), baseline=baseline, **decision))
             print("Stopped after epoch 2. Diagnostic saved to early_stop_diagnostic.json.", flush=True)
-            return None, gates
-    return directory / "best.pt", gates
+            return None, gates, None
+        if loss_stopped:
+            print(f"Stopped after epoch {epoch}: val_clean_loss did not improve for {args.patience} epochs.", flush=True)
+            break
+    return directory / "best.pt", gates, selection
 
 
 def output_path(value):
@@ -1333,36 +1434,74 @@ def output_path(value):
     return selected
 
 
-def arguments():
+def arguments(argv=None, *, load_state=False):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--sleep-csv")
-    parser.add_argument("--checkpoint", default=OFFICIAL, help="Official starting SP checkpoint file, folder, or HF repo")
-    parser.add_argument("--base-model", default=BASE, help="Llama HF repo or local weights/tokenizer snapshot")
+    parser.add_argument("--checkpoint", help="Official starting SP checkpoint file, folder, or HF repo")
+    parser.add_argument("--base-model", help="Llama HF repo or local weights/tokenizer snapshot")
     parser.add_argument("--eval-suites-json", type=Path, default=DEFAULT_SUITES)
     parser.add_argument("--output-dir", default="outputs/exp_cpdg_3090")
     parser.add_argument("--gpu", type=int, default=0, help="CUDA index among visible devices")
-    parser.add_argument("--epochs", type=int, default=4)
-    parser.add_argument("--seed", type=int, default=42, help="Training seed. Archive splits always use 42 and 43.")
-    parser.add_argument("--micro-batch", type=int, default=4)
+    parser.add_argument("--epochs", type=int)
+    parser.add_argument("--seed", type=int, help="Training seed. Archive splits always use 42 and 43.")
+    parser.add_argument("--micro-batch", type=int)
     parser.add_argument("--eval-batch", type=int, default=32)
-    parser.add_argument("--lr-lora", type=float, default=5e-5)
-    parser.add_argument("--early-stop-gate", dest="early_stop_gate", action="store_true", default=True)
-    parser.add_argument("--no-early-stop", dest="early_stop_gate", action="store_false")
+    parser.add_argument("--sleep-stats-unit", choices=("v", "uv"), help="EEG prompt statistics unit (default: v)")
+    parser.add_argument("--lr-enc", type=float, help="Encoder learning rate (default: 2e-5)")
+    parser.add_argument("--lr-proj", type=float, help="Projector learning rate (default: 2e-5)")
+    parser.add_argument("--lr-lora", type=float, help="LoRA learning rate (default: 5e-5)")
+    parser.add_argument("--warmup-frac", type=float, help="Fraction of optimizer steps for warmup (default: 0.05)")
+    parser.add_argument("--scheduler", choices=("linear", "cosine"), help="LR decay (default: cosine)")
+    parser.add_argument("--patience", type=int, help="Epochs without a clean loss improvement before stopping (default: 0, disabled)")
+    preset = parser.add_mutually_exclusive_group()
+    preset.add_argument("--stage4-from-har", action="store_true", help="Stage 4 schedule starting from HAR-SP")
+    preset.add_argument("--stage4-from-m4-uv", action="store_true", help="Stage 4 schedule starting from M4-SP with uV stats")
+    gate = parser.add_mutually_exclusive_group()
+    gate.add_argument("--early-stop-gate", action="store_true", default=None, help="Allow the validation diagnostic to stop epoch 2")
+    gate.add_argument("--no-early-stop", dest="early_stop_gate", action="store_false", help="Disable the epoch 2 diagnostic stop")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--resume", type=Path)
     mode.add_argument("--eval-only", type=Path)
     mode.add_argument("--smoke-test", action="store_true")
     mode.add_argument("--cpu-selftest", action="store_true")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    chosen = args.resume or args.eval_only
+    args.saved_state = None
+    saved = {}
+    if load_state and chosen:
+        import torch
+
+        args.saved_state = torch.load(chosen, map_location="cpu", weights_only=True)
+        if args.saved_state.get("schema") != 1:
+            parser.error("Expected a CPDG checkpoint created by this script.")
+        saved = args.saved_state["provenance"]
+        if ((args.stage4_from_har and not saved.get("stage4_from_har")) or
+                (args.stage4_from_m4_uv and not saved.get("stage4_from_m4_uv"))):
+            parser.error("The requested preset differs from the preset stored in the CPDG checkpoint.")
+        args.stage4_from_har = saved.get("stage4_from_har", False)
+        args.stage4_from_m4_uv = saved.get("stage4_from_m4_uv", False)
+    defaults = dict(LEGACY_PROTOCOL, checkpoint=OFFICIAL, base_model=BASE, seed=42, micro_batch=4)
+    if args.stage4_from_har or args.stage4_from_m4_uv:
+        defaults.update(STAGE4_PROTOCOL)
+        defaults["checkpoint"] = HAR_SP if args.stage4_from_har else M4_SP
+        if args.stage4_from_m4_uv:
+            defaults["sleep_stats_unit"] = "uv"
+    for key, default in defaults.items():
+        if getattr(args, key) is None:
+            setattr(args, key, saved.get("checkpoint_name" if key == "checkpoint" else key, default))
     if args.micro_batch < 2 or args.micro_batch % 2 or min(args.epochs, args.eval_batch) < 1:
         parser.error("micro-batch must be positive and even, with at least 2 sequences. Epochs and eval-batch must be positive.")
-    if not math.isfinite(args.lr_lora) or args.lr_lora <= 0:
-        parser.error("--lr-lora must be finite and positive")
+    for flag in ("lr_enc", "lr_proj", "lr_lora"):
+        lr = getattr(args, flag)
+        if not math.isfinite(lr) or lr <= 0:
+            parser.error(f"--{flag.replace('_', '-')} must be finite and positive")
+    if not 0 <= args.warmup_frac <= 1 or args.patience < 0:
+        parser.error("--warmup-frac must be in [0, 1] and --patience must be nonnegative")
     return args
 
 
 def main():
-    args = arguments()
+    args = arguments(load_state=True)
     # The official SP loader prints Unicode status marks even under Windows legacy code pages.
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(errors="backslashreplace")
@@ -1377,7 +1516,7 @@ def main():
     hashes = {} if args.smoke_test else dict(sleep_csv=sha256(csv_path), eval_suites=sha256(suite_file))
     if not args.smoke_test and hashes["sleep_csv"] != suites["archive_sha256"]["sleep_csv"]:
         raise SystemExit("CSV SHA-256 differs from the archived SleepEDF release. Verify the --sleep-csv file.")
-    data = load_data(csv_path, args.smoke_test)
+    data = load_data(csv_path, args.smoke_test, args.sleep_stats_unit)
     train_strings = set() if args.smoke_test else validate_suites(data, suites)
     base = Path(args.base_model)
     if not base.is_dir():
@@ -1413,7 +1552,7 @@ def main():
         group = [plan.by_stage[s][0] for s in STAGES]
         model.train()
         stats = train_step(model, plan, group, hard_neighbors(data), random.Random(args.seed), 2,
-                           adamw(model, args.lr_lora))
+                           adamw(model, args))
         scored = candidate_readout(model, plan, [Job(group[0], "Answer:")])
         generated, _ = generation(model, plan, [Job(group[0])], 1, limit=8)
         assert len(scored) == len(generated) == 1
@@ -1423,30 +1562,41 @@ def main():
 
     output = output_path(args.output_dir)
     output.mkdir(parents=True, exist_ok=True)
-    provenance = dict(inputs=hashes, seed=args.seed, epochs=args.epochs, micro_batch=args.micro_batch,
-                      lr_lora=args.lr_lora, base_model=args.base_model)
+    provenance = dict(inputs=hashes, seed=args.seed, micro_batch=args.micro_batch, base_model=args.base_model,
+                      checkpoint_name=args.checkpoint, stage4_from_har=args.stage4_from_har,
+                      stage4_from_m4_uv=args.stage4_from_m4_uv,
+                      **{key: getattr(args, key) for key in LEGACY_PROTOCOL})
     chosen = args.eval_only or args.resume
-    state = torch.load(chosen, map_location="cpu", weights_only=True) if chosen else None
-    if state and state.get("schema") != 1:
-        raise SystemExit("Expected a CPDG checkpoint created by this script.")
-    if args.resume and provenance != state["provenance"]:
-        raise SystemExit("--resume requires the same dataset, checkpoint, seed, micro-batch, LR and total epochs.")
-    if args.eval_only and state["provenance"]["inputs"] != hashes:
-        raise SystemExit("--eval-only requires the same CSV, suites and official starting checkpoint.")
+    state = args.saved_state
+    del args.saved_state
+    if state:
+        saved_provenance = {**LEGACY_PROTOCOL, "checkpoint_name": args.checkpoint, "stage4_from_har": False,
+                            "stage4_from_m4_uv": False, **state["provenance"]}
+        if args.resume and provenance != dict(saved_provenance, checkpoint_name=args.checkpoint,
+                                              early_stop_gate=args.early_stop_gate):
+            raise SystemExit("--resume requires the same input hashes and training settings as the saved run.")
+        if args.eval_only and (saved_provenance["inputs"] != hashes
+                              or saved_provenance["sleep_stats_unit"] != args.sleep_stats_unit):
+            raise SystemExit("--eval-only requires the same CSV, suites, official starting checkpoint and EEG stats unit.")
     if args.eval_only:
         gates = state["gates"]
+        selection = checkpoint_selection(state)
+        provenance = saved_provenance
     else:
-        chosen, gates = train(model, plan, suites, args, output, provenance, state)
+        chosen, gates, selection = train(model, plan, suites, args, output, provenance, state)
         if chosen is None:
             assert sha256(csv_path) == hashes["sleep_csv"]
             return
         state = torch.load(chosen, map_location="cpu", weights_only=True)
     restore_weights(model, state["weights"])
+    checkpoint_epoch = state["epoch"]
     del state
     torch.cuda.empty_cache()
     result = full_evaluation(model, plan, suites, train_strings, args.eval_batch, output)
     refs = suites["reference_baselines"]
     result.update(reference_baselines=refs, gates=gates, input_sha256=hashes,
+                  sleep_stats_unit=args.sleep_stats_unit, training_provenance=provenance,
+                  checkpoint_selection=selection, checkpoint_epoch=checkpoint_epoch,
                   checkpoint_sha256=sha256(chosen), checkpoint=str(chosen.absolute()),
                   device=torch.cuda.get_device_name(device), elapsed_seconds=time.perf_counter() - start)
     assert sha256(csv_path) == hashes["sleep_csv"] and sha256(suite_file) == hashes["eval_suites"]
