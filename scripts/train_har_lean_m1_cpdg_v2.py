@@ -16,6 +16,7 @@ import random
 import re
 import shutil
 import sys
+import tempfile
 import time
 
 import numpy as np
@@ -160,10 +161,16 @@ def manifest(paths):
 
 
 def write_json(path, value):
-    temp = path.with_suffix(path.suffix + ".tmp")
-    temp.write_text(json.dumps(value, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
-                    encoding="utf-8")
-    temp.replace(path)
+    stream = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
+                                         prefix=f".{path.name}.", suffix=".tmp", delete=False)
+    temp = Path(stream.name)
+    try:
+        with stream:
+            json.dump(value, stream, indent=2, ensure_ascii=False, allow_nan=False)
+            stream.write("\n")
+        temp.replace(path)
+    finally:
+        temp.unlink(missing_ok=True)
 
 
 def publish_hashes(output, inputs, before):
@@ -476,6 +483,7 @@ class TokenPlan:
         assert len(set(self.paths)) == len(HAR_CLASSES)
         assert all(a != b[:len(a)] for i, a in enumerate(self.paths)
                    for j, b in enumerate(self.paths) if i != j)
+        self.candidate_trie = candidate_trie(self.paths)
         self.cuts = [sentence_ends(body) for body in data.bodies]
         self.by_class = {label: [] for label in HAR_CLASSES}
         self.cross_class = {}
@@ -692,15 +700,15 @@ def lora_parameters(model):
     return {name: param for name, param in model.llm.named_parameters() if "lora_" in name}
 
 
-def load_model(args, base, initialization, tokenizer):
+def load_model(args, base, tokenizer, initialization=None):
     from opentslm.model.llm.OpenTSLMSP import OpenTSLMSP
 
     model = OpenTSLMSP(llm_id=str(base), device=args.device)
     assert model.tokenizer.get_vocab() == tokenizer.get_vocab()
-    state = torch.load(initialization, map_location="cpu", weights_only=True)
-    model.encoder.load_state_dict(state["encoder_state"], strict=True)
-    model.projector.load_state_dict(state["projector_state"], strict=True)
-    del state
+    if initialization is not None:
+        state = read_checkpoint(initialization)
+        model.encoder.load_state_dict(state["encoder_state"], strict=True)
+        model.projector.load_state_dict(state["projector_state"], strict=True)
     assert model.patch_size == 4 and model.llm.config.hidden_size == 2048
     model.enable_lora(16, 32, 0.)
     lora = lora_parameters(model)
@@ -908,6 +916,7 @@ def train_step(model, plan, group, neighbors, rng, args, micro, optimizer, sched
 def verify_cpu(data, plan):
     from opentslm.model.llm.OpenTSLMSP import OpenTSLMSP
     from opentslm.time_series_datasets.har_cot.HARCoTQADataset import HARCoTQADataset
+    from transformers import LlamaConfig, LlamaForCausalLM
 
     dataset = HARCoTQADataset.__new__(HARCoTQADataset)
     dataset.EOS_TOKEN = ""
@@ -1001,10 +1010,22 @@ def verify_cpu(data, plan):
     for sample, expanded, original in zip(samples, lengths, baseline_lengths):
         text_tokens = sum(len(ids) for ids in plan.tokenizer(list(prompt_text(sample))).input_ids)
         assert expanded - text_tokens == 108 and original - text_tokens == 96
+
+    token_map = {token: i for i, token in enumerate(sorted({t for path in plan.paths for t in path}))}
+    paths = tuple(tuple(token_map[token] for token in path) for path in plan.paths)
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(17)
+        scorer = LlamaForCausalLM(LlamaConfig(vocab_size=32, hidden_size=64, intermediate_size=128,
+                                              num_hidden_layers=2, num_attention_heads=4)).eval()
+        scorer.set_attn_implementation("sdpa")
+        inputs = torch.randn(2, 19, 64)
+    mask = torch.ones(2, 19, dtype=torch.long)
+    mask[1, :4] = 0
     return {
         "prompt_parity_rows": len(refs), "candidate_token_paths": dict(zip(HAR_CLASSES, plan.paths)),
         "normalized_feature_shape": list(data.spectral.shape), "signal_tokens": 108,
         "pair_avg_prompt_checks": pair_checks, "signal_head_isolated": True,
+        "candidate_trie": verify_candidate_trie(scorer, inputs, mask, paths),
     }
 
 
@@ -1070,36 +1091,97 @@ def position_ids(mask):
     return (mask.cumsum(dim=1) - 1).masked_fill(mask == 0, 1)
 
 
-def candidate_batch(model, plan, jobs):
-    """Score each complete label path from a shared, left-padded prompt cache."""
-    inputs, mask = input_jobs(model, plan, jobs)
-    net = model.llm.get_base_model()
+def candidate_trie(paths):
+    """Map each proper prefix to its next tokens and their optional leaf indices."""
+    trie = defaultdict(dict)
+    for index, path in enumerate(paths):
+        for depth, token in enumerate(path):
+            trie[path[:depth]][token] = index if depth + 1 == len(path) else None
+    return dict(trie)
+
+
+def score_candidate_paths(net, inputs, mask, trie, count):
     root = net(inputs_embeds=inputs, attention_mask=mask, position_ids=position_ids(mask),
                logits_to_keep=1, use_cache=True)
-    first = root.logits[:, 0].float().log_softmax(-1)
     cache = root.past_key_values
-    base_length = cache.get_seq_length()
-    prefix_groups = defaultdict(list)
-    scores = [first[:, path[0]] for path in plan.paths]
-    for index, path in enumerate(plan.paths):
-        if len(path) > 1:
-            prefix_groups[path[:-1]].append(index)
-    for prefix, candidates in prefix_groups.items():
-        ids = torch.tensor(prefix, device=model.device).expand(len(jobs), -1)
-        full_mask = torch.cat((mask, torch.ones_like(ids)), dim=1)
-        out = net(input_ids=ids, attention_mask=full_mask,
-                  position_ids=position_ids(full_mask)[:, -len(prefix):],
-                  past_key_values=cache, use_cache=True)
-        logp = out.logits.float().log_softmax(-1)
-        for index in candidates:
-            path = plan.paths[index]
-            scores[index] = scores[index] + logp[:, range(len(prefix)), path[1:]].sum(1)
-        cache.crop(base_length)
+    scores = [None] * count
+
+    def visit(prefix, parent_mask, logits, prefix_score):
+        # Outgoing edges divide the parent's mass using one probability vector.
+        # BF16 SDPA may round a shared prefix differently at different query lengths.
+        logp = logits[:, 0].float().log_softmax(-1)
+        for token, index in trie[prefix].items():
+            score = prefix_score + logp[:, token]
+            if index is not None:
+                scores[index] = score
+                continue
+            ids = parent_mask.new_full((len(parent_mask), 1), token)
+            step_mask = torch.cat((parent_mask, torch.ones_like(ids)), dim=1)
+            out = net(input_ids=ids, attention_mask=step_mask, position_ids=position_ids(step_mask)[:, -1:],
+                      past_key_values=cache, logits_to_keep=1, use_cache=True)
+            visit((*prefix, token), step_mask, out.logits, score)
+            cache.crop(parent_mask.shape[1])
+
+    visit((), mask, root.logits, 0.)
+    return torch.stack(scores, dim=1)
+
+
+@torch.inference_mode()
+def verify_candidate_trie(net, inputs, mask, paths):
+    trie = candidate_trie(paths)
+    assert any(prefix and len(edges) > 1 for prefix, edges in trie.items())
+    assert mask[:, 0].min() == 0 and mask[:, -1].min() == 1
+    scores = score_candidate_paths(net, inputs, mask, trie, len(paths))
+    direct = []
+    for path in paths:
+        prefix = mask.new_tensor(path[:-1]).expand(len(mask), -1)
+        full_mask = torch.cat((mask, torch.ones_like(prefix)), dim=1)
+        embeddings = torch.cat((inputs, net.get_input_embeddings()(prefix).to(inputs.dtype)), dim=1)
+        logits = net(inputs_embeds=embeddings, attention_mask=full_mask, position_ids=position_ids(full_mask),
+                     logits_to_keep=len(path), use_cache=False).logits
+        direct.append(logits.float().log_softmax(-1)[:, range(len(path)), path].sum(1))
+    direct = torch.stack(direct, dim=1)
+    # Cached and uncached BF16 SDPA use different query shapes and can round differently.
+    torch.testing.assert_close(scores, direct, rtol=0, atol=.15 if inputs.is_cuda else 1e-5)
+
+    seen = []
+    prefix = ()
+
+    def restrict_to_trie(_, __, kwargs, out):
+        nonlocal prefix
+        depth = kwargs["attention_mask"].shape[1] - mask.shape[1]
+        if depth:
+            ids = kwargs["input_ids"]
+            assert ids.shape == (len(mask), 1)
+            prefix = (*prefix[:depth - 1], ids[0, 0].item())
+        assert len(prefix) == depth and out.past_key_values.get_seq_length() == mask.shape[1] + depth
+        if inputs.is_cuda:
+            assert out.logits.dtype == torch.bfloat16
+        seen.append(prefix)
+        tokens = list(trie[prefix])
+        logits = torch.full_like(out.logits, -torch.inf)
+        logits[..., tokens] = out.logits[..., tokens]
+        out.logits = logits
+
+    with net.register_forward_hook(restrict_to_trie, with_kwargs=True):
+        sharpened = score_candidate_paths(net, inputs, mask, trie, len(paths))
+    assert Counter(seen) == {prefix: 1 for prefix in trie}
+    mass = sharpened.double().exp().sum(dim=1)
+    assert torch.isfinite(sharpened).all() and ((.999999 <= mass) & (mass <= 1.000001)).all(), mass
+    return {"max_uncached_logp_error": (scores - direct).abs().max().item(),
+            "max_candidate_mass": scores.double().exp().sum(dim=1).max().item(),
+            "sharpened_mass": mass.tolist(), "prefix_forwards": len(seen)}
+
+
+def candidate_batch(model, plan, jobs):
+    """Score the prefix-free label paths from a shared, left-padded prompt cache."""
+    inputs, mask = input_jobs(model, plan, jobs)
+    net = model.llm.get_base_model()
     results = []
-    for logp in torch.stack(scores, dim=1).tolist():
+    for logp in score_candidate_paths(net, inputs, mask, plan.candidate_trie, len(plan.paths)).tolist():
         probability = np.exp(np.asarray(logp, dtype=np.float64))
         mass = float(probability.sum())
-        assert 0 < mass <= 1.000001 and np.isfinite(logp).all(), (mass, logp)
+        assert 0 < mass <= 1.00001 and np.isfinite(logp).all(), (mass, logp)
         results.append({"prediction": HAR_CLASSES[int(probability.argmax())], "mass": mass,
                         "candidate_logp": logp, "normalized_probabilities": (probability / mass).tolist()})
     return results
@@ -1397,8 +1479,9 @@ def figure(result, output, method):
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
-    fig, axes = plt.subplots(1, 2, figsize=(10.4, 4.4), sharey=True, layout="constrained")
+    fig, axes = plt.subplots(1, 2, figsize=(10.4, 4.4), sharey=True)
     colors = ["#56738f", "#8b98a4", "#256958"]
+    legend = {}
     for axis, split, title in zip(axes, ("full_test", "dedup_test"), ("Official test", "Deduplicated test")):
         clean = result[split]["clean"]
         groups = [("Official har-sp", REFERENCES["official_har_sp"][split])]
@@ -1418,9 +1501,12 @@ def figure(result, output, method):
         axis.grid(axis="y", color="#e5e8eb")
         axis.set_axisbelow(True)
         axis.spines[["top", "right"]].set_visible(False)
-        axis.legend(loc="lower center", frameon=False, fontsize=8)
+        handles, labels = axis.get_legend_handles_labels()
+        legend.update(zip(labels, handles))
     axes[0].set_ylabel("Score (%)")
     fig.suptitle("HAR-CoT activity recognition")
+    fig.legend(legend.values(), legend.keys(), loc="lower center", ncol=len(legend), frameon=False, fontsize=8)
+    fig.tight_layout(rect=(0, .07, 1, 1))
     fig.savefig(output, dpi=180)
     plt.close(fig)
 
@@ -1509,7 +1595,7 @@ def validation(model, plan, args, *, smoke=False):
     return {"val_clean_loss": loss, "loss_windows": len(loss_sources), "clean": clean, "swap_har": swaps}
 
 
-def full_evaluation(model, plan, args, output, checkpoint_tag, *, smoke=False):
+def full_evaluation(model, plan, args, output, checkpoint_tag, checkpoint_hash, data_hashes, *, smoke=False):
     data = plan.data
     width = args.eval_batch
     limit = args.smoke_max_new_tokens if smoke else args.max_new_tokens
@@ -1522,8 +1608,25 @@ def full_evaluation(model, plan, args, output, checkpoint_tag, *, smoke=False):
         pairs = list(chunks(sources, 2))
         if any(data.labels[a] == data.labels[b] for a, b in pairs):
             raise AssertionError("Smoke swaps must be cross-class")
-    clean = generation(model, plan, [Job(i, nocot=args.direct) for i in sources], width, limit,
-                       "Test greedy clean")
+    cache = output / "cache" / f"clean_rows_{checkpoint_hash[:16]}_tok{limit}.json"
+    identity = {"schema": 1, "checkpoint_sha256": checkpoint_hash, "data": data_hashes,
+                "max_new_tokens": limit, "mode": args.mode, "smoke": smoke}
+    clean = None
+    try:
+        saved = json.loads(cache.read_text(encoding="utf-8"))
+    except (FileNotFoundError, ValueError):
+        saved = None
+    if isinstance(saved, dict) and saved.get("identity") == identity:
+        rows = saved.get("rows")
+        if (isinstance(rows, list) and all(isinstance(row, dict) for row in rows)
+                and [row.get("source") for row in rows] == sources):
+            clean = rows
+            print(f"Loaded {len(clean):,} Test greedy clean rows from {cache}", flush=True)
+    if clean is None:
+        clean = generation(model, plan, [Job(i, nocot=args.direct) for i in sources], width, limit,
+                           "Test greedy clean")
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        write_json(cache, {"identity": identity, "rows": clean})
     lookup = {row["source"]: row for row in clean}
     aux = signal_readout(model, data, sources, width, "Test standalone SignalHead")
     print("Fitting train-only TF-IDF rationale probe", flush=True)
@@ -1569,7 +1672,7 @@ def full_evaluation(model, plan, args, output, checkpoint_tag, *, smoke=False):
     hijack, audit = evaluate_hijacks(model, plan, width, limit, lookup, smoke)
     outcomes["hijack"] = hijack
     outcomes["physical_audit"] = physical_audit(model, plan, width, limit, smoke)
-    outcomes.update(checkpoint=checkpoint_tag, smoke=smoke, references=REFERENCES,
+    outcomes.update(checkpoint=checkpoint_tag, checkpoint_sha256=checkpoint_hash, smoke=smoke, references=REFERENCES,
                     dataset=data.audit(), mode=args.mode, lean_m1=args.lean, cpdg_v2=args.cpdg,
                     nocot_prompt=NOCOT, body_probe_label_words_masked=True)
     output.mkdir(parents=True, exist_ok=True)
@@ -1646,6 +1749,29 @@ def link_checkpoint(source, target):
 
 def read_checkpoint(path):
     return torch.load(path, map_location="cpu", weights_only=True)
+
+
+def restore_evaluation_checkpoint(model, plan, args, path):
+    state = read_checkpoint(path)
+    if state.get("schema") != 1:
+        raise ValueError(f"{path}: unsupported evaluation checkpoint schema {state.get('schema')!r}")
+    saved = state.get("signature", {}).get("training", {})
+    for key in ("mode", "lean", "cpdg", "dedup_train_internal"):
+        expected = getattr(args, key)
+        if saved.get(key) != expected:
+            raise ValueError(f"{path}: checkpoint {key}={saved.get(key)!r} differs from requested {expected!r}")
+    if state.get("feature_stats") != plan.data.feature_stats:
+        raise ValueError(f"{path}: checkpoint feature_stats differ from the fitted HAR normalization")
+    restore_weights(model, state["weights"])
+    return state.get("smoke", False)
+
+
+def evaluate_checkpoints(model, plan, args, evaluations, hashes, data_hashes):
+    for path, destination in evaluations:
+        smoke = restore_evaluation_checkpoint(model, plan, args, path)
+        print(f"Evaluating {path}{' on the smoke subset' if smoke else ''}", flush=True)
+        full_evaluation(model, plan, args, destination, path.name, hashes[str(path.absolute())],
+                        data_hashes, smoke=smoke)
 
 
 def learning_schedule(optimizer, steps, fraction_warmup):
@@ -1789,12 +1915,12 @@ def smoke_attempt(model, plan, args, neighbors, micro):
     return {"micro_batch": micro, "per_step": 32, "steps": logs, **cuda_memory(args.device)}
 
 
-def run_smoke(args, plan, base, initialization, neighbors, hard_info, output):
+def run_smoke(args, plan, base, initialization, neighbors, hard_info, output, signature, data_hashes):
     attempts = []
     selected_state, selected_micro = None, None
     for micro in (8, 4):
         seed_torch(args.seed)
-        model = load_model(args, base, initialization, plan.tokenizer)
+        model = load_model(args, base, plan.tokenizer, initialization)
         try:
             result = smoke_attempt(model, plan, args, neighbors, micro)
         except torch.cuda.OutOfMemoryError as error:
@@ -1811,17 +1937,25 @@ def run_smoke(args, plan, base, initialization, neighbors, hard_info, output):
     if selected_state is None:
         raise RuntimeError(f"GPU smoke could not finish at either micro-batch size: {attempts}")
 
-    model = load_model(args, base, initialization, plan.tokenizer)
+    model = load_model(args, base, plan.tokenizer)
     smoke_checkpoint = output / "checkpoints" / "smoke_step_2.pt"
-    save_checkpoint(smoke_checkpoint, {"weights": selected_state, "feature_stats": plan.data.feature_stats})
+    save_checkpoint(smoke_checkpoint, {"schema": 1, "smoke": True, "signature": signature,
+                                       "weights": selected_state, "feature_stats": plan.data.feature_stats})
     del selected_state
-    restore_weights(model, read_checkpoint(smoke_checkpoint)["weights"])
+    restore_evaluation_checkpoint(model, plan, args, smoke_checkpoint)
     args.micro_batch = selected_micro
     args.eval_batch = min(args.eval_batch, selected_micro)
     torch.cuda.empty_cache()
     torch.cuda.reset_peak_memory_stats(args.device)
+    model.eval()
+    sources = balanced_sources(plan.data, plan.data.dedup_test, 1, args.seed + 20)
+    with torch.inference_mode(), precision(model):
+        inputs, mask = input_jobs(model, plan, [Job(sources[0], nocot=True), Job(sources[1], "Answer:")])
+        trie_checks = verify_candidate_trie(model.llm.get_base_model(), inputs, mask, plan.paths)
+    del inputs, mask
     diagnostic = validation(model, plan, args, smoke=True)
-    result = full_evaluation(model, plan, args, output, smoke_checkpoint.name, smoke=True)
+    result = full_evaluation(model, plan, args, output, smoke_checkpoint.name, sha256(smoke_checkpoint),
+                             data_hashes, smoke=True)
     figure_path = output / "fig1_har_lean_m1_cpdg_v2_results.png"
     assert figure_path.read_bytes()[:8] == b"\x89PNG\r\n\x1a\n"
     assert result["full_test"]["clean"]["n"] == result["dedup_test"]["clean"]["n"] == 8
@@ -1831,6 +1965,7 @@ def run_smoke(args, plan, base, initialization, neighbors, hard_info, output):
         "gpu": torch.cuda.get_device_name(args.device), "attempts": attempts, "selected_micro_batch": selected_micro,
         "fallback_reserved_gib_threshold": SMOKE_RESERVATION_LIMIT_GIB,
         "eval_memory": cuda_memory(args.device), "hard_neighbors": hard_info, "val": diagnostic,
+        "candidate_trie": trie_checks,
         "n_test_generation": 8, "n_sent0_per_condition": 8, "n_swap_per_condition": 8,
         "n_hijack_per_condition": 8, "figure_rendered": True,
     })
@@ -1844,6 +1979,7 @@ def arguments():
     parser.add_argument("--base-model", default=BASE, help="HF repo or local Llama-3.2-1B snapshot")
     parser.add_argument("--output-dir", type=Path)
     parser.add_argument("--resume", type=Path, help="Resume from an epoch checkpoint")
+    parser.add_argument("--eval-checkpoint", type=Path, help="Evaluate one saved .pt file with --eval-only")
     parser.add_argument("--mode", choices=MODELS, default="lean-m1-cpdg-v2")
     parser.add_argument("--no-lean-m1", action="store_true")
     parser.add_argument("--dedup-train-internal", action="store_true")
@@ -1861,9 +1997,10 @@ def arguments():
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--cpu-threads", type=int, default=min(6, os.cpu_count() or 1))
-    tests = parser.add_mutually_exclusive_group()
-    tests.add_argument("--cpu-selftest", action="store_true")
-    tests.add_argument("--smoke-test", action="store_true")
+    actions = parser.add_mutually_exclusive_group()
+    actions.add_argument("--cpu-selftest", action="store_true")
+    actions.add_argument("--smoke-test", action="store_true")
+    actions.add_argument("--eval-only", action="store_true", help="Evaluate saved weights without training")
     args = parser.parse_args()
     args.lean, args.cpdg = MODELS[args.mode]
     args.lean = args.lean and not args.no_lean_m1
@@ -1878,8 +2015,10 @@ def arguments():
         parser.error("Warmup fraction must be in [0,1) and all learning rates must be positive and finite")
     if args.smoke_test and (not args.lean or not args.cpdg or args.per_step != 32 or args.micro_batch != 8):
         parser.error("GPU smoke uses Lean-M1 + CPDG-v2, --per-step 32, and starts at --micro-batch 8")
-    if args.resume and (args.smoke_test or args.cpu_selftest):
+    if args.resume and (args.smoke_test or args.cpu_selftest or args.eval_only):
         parser.error("--resume is for full training")
+    if args.eval_checkpoint and (not args.eval_only or args.eval_checkpoint.suffix.lower() != ".pt"):
+        parser.error("--eval-checkpoint requires --eval-only and a .pt file")
     return args
 
 
@@ -1901,21 +2040,37 @@ def main():
     paths = csv_paths(args.har_dir, args.auto_download)
     base = Path(args.base_model).expanduser()
     base = base.absolute() if base.is_dir() else snapshot(args.base_model)
-    initialization = official_path(args.checkpoint)
-    input_dirs = (paths[0].parent, base.resolve(), initialization.parent.resolve())
+    initialization = None if args.eval_only else official_path(args.checkpoint)
+    input_dirs = [paths[0].parent, base.resolve()]
+    if initialization is not None:
+        input_dirs.append(initialization.parent.resolve())
     if any(output.is_relative_to(directory) or directory.is_relative_to(output) for directory in input_dirs):
         raise ValueError("Output directory must be separate from the dataset and model directories")
-    if not args.resume and not (args.smoke_test or args.cpu_selftest) and any(
+    if not args.resume and not (args.smoke_test or args.cpu_selftest or args.eval_only) and any(
         (output / "checkpoints").glob("epoch_*.pt")
     ):
-        raise FileExistsError(f"{output} already contains epoch checkpoints; use --resume or a new output directory")
+        raise FileExistsError(f"{output} already contains epoch checkpoints; use --resume, --eval-only, "
+                              "or a new output directory")
     print("[Init 2/6] Hashing read-only CSVs and cached model files", flush=True)
     base_files = sorted(p for p in base.rglob("*") if p.is_file())
-    checkpoint_files = [initialization]
-    if "snapshots" in initialization.parts:
+    checkpoint_files = [initialization] if initialization is not None else []
+    if initialization is not None and "snapshots" in initialization.parts:
         checkpoint_files = sorted(p for p in initialization.parent.rglob("*") if p.is_file())
     inputs = [*paths, *base_files, *checkpoint_files]
+    evaluations = []
+    if args.eval_only:
+        primary = args.eval_checkpoint or output / "checkpoints" / "best_val_loss.pt"
+        evaluations.append((primary, output))
+        best_f1 = output / "checkpoints" / "best.pt"
+        if args.eval_checkpoint is None and best_f1.is_file():
+            evaluations.append((best_f1, output / "best_f1_evaluation"))
+        inputs.extend(path for path, _ in evaluations)
     before = manifest(inputs)
+    if len(evaluations) == 2 and before[str(primary.absolute())] == before[str(best_f1.absolute())]:
+        print("best.pt has the same SHA-256 as best_val_loss.pt", flush=True)
+        evaluations.pop()
+    data_hashes = {"splits": {split: before[str(path.absolute())] for split, path in zip(SPLIT_SIZES, paths)},
+                   "base": {path.relative_to(base).as_posix(): before[str(path.absolute())] for path in base_files}}
     definition = {key: getattr(args, key) for key in (
         "mode", "lean", "cpdg", "dedup_train_internal", "per_step", "epochs", "patience",
         "lr_enc", "lr_proj", "lr_lora", "warmup_frac", "seed", "max_new_tokens",
@@ -1941,34 +2096,39 @@ def main():
         assert tokenizer.is_fast and (tokenizer.bos_token_id, tokenizer.eos_token_id) == (128000, 128001)
         plan = TokenPlan(data, tokenizer)
         if args.cpu_selftest:
-            print("[Init 5/6] Verifying official prompt parity, pair masks and auxiliary isolation on CPU", flush=True)
+            print("[Init 5/6] Verifying prompt parity, pair masks, auxiliary isolation and the candidate trie on CPU",
+                  flush=True)
             checks = verify_cpu(data, plan)
             print("[Init 6/6] Writing CPU verification report", flush=True)
             write_json(output / "cpu_selftest.json", {"dataset": data.audit(), "shells": shells, **checks})
         else:
             if torch.device(args.device).type != "cuda" or not torch.cuda.is_available():
-                raise RuntimeError("GPU training requires CUDA; use --cpu-selftest for CPU verification")
+                raise RuntimeError("GPU training and evaluation require CUDA; use --cpu-selftest for CPU verification")
+            torch.cuda.set_device(args.device)
             if not torch.cuda.is_bf16_supported():
                 raise RuntimeError("Expected a CUDA card with bfloat16 support")
-            print(f"[Init 5/6] Preparing {torch.cuda.get_device_name(args.device)} and train-only neighbors",
-                  flush=True)
-            torch.cuda.set_device(args.device)
             seed_torch(args.seed)
-            neighbors, hard_info = (hard_neighbors(plan, args.device, args.seed) if args.cpdg else ({}, None))
-            print("[Init 6/6] Loading official encoder/projector and attaching fresh LoRA", flush=True)
-            if args.smoke_test:
-                run_smoke(args, plan, base, initialization, neighbors, hard_info, output)
+            print(f"[Init 5/6] Preparing {torch.cuda.get_device_name(args.device)}", flush=True)
+            neighbors, hard_info = (hard_neighbors(plan, args.device, args.seed)
+                                    if args.cpdg and not args.eval_only else ({}, None))
+            if args.eval_only:
+                print("[Init 6/6] Loading the base model for checkpoint evaluation", flush=True)
+                model = load_model(args, base, tokenizer)
+                evaluate_checkpoints(model, plan, args, evaluations, before, data_hashes)
             else:
-                model = load_model(args, base, initialization, tokenizer)
-                selection = train(model, plan, args, output, signature, neighbors, hard_info)
-                best_loss_path = output / "checkpoints" / "best_val_loss.pt"
-                best_f1_path = output / "checkpoints" / "best.pt"
-                evaluation = [(best_loss_path, output)]
-                if selection["best_loss_epoch"] != selection["best_f1_epoch"]:
-                    evaluation.append((best_f1_path, output / "best_f1_evaluation"))
-                for path, destination in evaluation:
-                    restore_weights(model, read_checkpoint(path)["weights"])
-                    full_evaluation(model, plan, args, destination, path.name)
+                print("[Init 6/6] Loading official encoder/projector and attaching fresh LoRA", flush=True)
+                if args.smoke_test:
+                    run_smoke(args, plan, base, initialization, neighbors, hard_info, output, signature, data_hashes)
+                else:
+                    model = load_model(args, base, tokenizer, initialization)
+                    selection = train(model, plan, args, output, signature, neighbors, hard_info)
+                    evaluations = [(output / "checkpoints" / "best_val_loss.pt", output)]
+                    if selection["best_loss_epoch"] != selection["best_f1_epoch"]:
+                        evaluations.append((output / "checkpoints" / "best.pt", output / "best_f1_evaluation"))
+                    evaluated = [path for path, _ in evaluations]
+                    before.update(manifest(evaluated))
+                    inputs.extend(evaluated)
+                    evaluate_checkpoints(model, plan, args, evaluations, before, data_hashes)
     finally:
         print("Verifying SHA-256 of read-only inputs", flush=True)
         publish_hashes(output, inputs, before)
